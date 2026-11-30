@@ -9215,15 +9215,34 @@ const WINDOW: u64 = 4 << 20;
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end ([`reach`] past the cell), and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// Unset, the grid is 4 MiB, or [`SMALL_HOST_WINDOW`] on a PC with under
+/// 24 GiB of RAM ([`crate::residency::small_host_ram`]): Windows lets a card
+/// share at most half the RAM there, and windows are most of what it shares.
+/// On a 16 GB laptop (RTX 3070 Laptop 8 GB, Series S profile, 2026-11-29)
+/// the intro ran that shared memory out with the 4 MiB grid (host command
+/// lists failed with `0x8007000E` at 500-560 s) and got through the whole
+/// intro on 256 KiB with no other switch (900 s; windows held 2.2-3.9 GB
+/// against 3.6-6.0 GB on 4 MiB). The same memory asked for with different
+/// ranges can then lie in more than one window, which costs less than the
+/// cells nothing reads. (Ported from ZigZagBoi1/ScarlettPort 3c0553e,
+/// #842 by letstalkaboutdune, GPL-3.0-or-later.)
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        let small = crate::residency::small_host_ram();
+        let grid = grid_or(kb, default_grid(small));
+        tracing::info!(window_kb = grid >> 10, asked = kb.is_some(), small_host = small, "window grid for asks with a length");
+        grid
     })
+}
+
+/// The grid of [`window`] on a PC with under 24 GiB of RAM.
+const SMALL_HOST_WINDOW: u64 = 256 << 10;
+
+/// The grid [`window`] takes when `VICTORY_WINDOW_KB` is not set.
+fn default_grid(small_host: bool) -> u64 {
+    if small_host { SMALL_HOST_WINDOW } else { WINDOW }
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
@@ -9232,6 +9251,15 @@ fn grid(kb: Option<u64>) -> u64 {
     match kb {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
         _ => WINDOW,
+    }
+}
+
+/// [`grid`] of a setting, or `default` when there is none: a setting that is
+/// set (even one [`grid`] does not take) decides as before.
+fn grid_or(kb: Option<u64>, default: u64) -> u64 {
+    match kb {
+        None => default,
+        set => grid(set),
     }
 }
 
@@ -10545,11 +10573,20 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in,
+        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, default_grid, grid, grid_or, grow_reach, grown_extent, holder, holding_in,
         longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
         window_of,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn small_hosts_default_to_the_finer_grid_and_a_setting_still_decides() {
+        assert_eq!(default_grid(false), WINDOW);
+        assert_eq!(default_grid(true), 256 << 10);
+        assert_eq!(grid_or(None, 256 << 10), 256 << 10);
+        assert_eq!(grid_or(Some(1024), 256 << 10), 1 << 20);
+        assert_eq!(grid_or(Some(3), 256 << 10), WINDOW);
+    }
     use std::sync::{Arc, Weak};
 
     /// A growing window holds what was asked on 256 KiB steps, takes in the
