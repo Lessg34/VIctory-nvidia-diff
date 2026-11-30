@@ -3423,6 +3423,9 @@ const SPARE_MOST: u64 = 128 << 20;
 const SPARE_FLOOR: u64 = 16 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
+/// The chunks kept while the PC's memory is short with [`spare_floor`], and
+/// with commit critically low.
+const SPARE_FLOOR_KEPT: [u64; 2] = [192 << 20, 64 << 20];
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -3769,7 +3772,7 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
 /// gone only when commit is critical ([`spare_trim_to`]).
 fn trim_spare_uploads() {
-    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit(), spare_floor());
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
         drop(freed); // Release D3D12 objects outside the lock.
@@ -3783,14 +3786,26 @@ fn trim_spare_uploads() {
 /// free), and wiping the spares whole at 1 Hz made each second's first
 /// copies wait for fresh allocations (#1520). Every input is a parameter,
 /// so a test can replay it.
-fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
-    if keeps {
-        SPARE_MOST
-    } else if critical {
-        0
-    } else {
-        SPARE_FLOOR
+fn spare_trim_to(keeps: bool, critical: bool, floor: bool) -> u64 {
+    match (keeps, critical, floor) {
+        (true, _, false) => SPARE_MOST,
+        (true, _, true) => SPARE_MOST.max(SPARE_FLOOR_KEPT[0]),
+        (false, true, false) => 0,
+        (false, true, true) => SPARE_FLOOR_KEPT[1],
+        (false, false, false) => SPARE_FLOOR,
+        (false, false, true) => SPARE_FLOOR_KEPT[0],
     }
+}
+
+/// `VICTORY_SPARE_FLOOR` (on unless `0`): under memory pressure 192 MiB of
+/// chunks stay, 64 MiB with commit critically low, instead of 16 MiB and
+/// none. On a 16 GB PC the pressure holds for all of play, and with 16 MiB
+/// kept the translating threads made 340-440 new 4 MiB chunks each in 10 s,
+/// waiting up to 63 ms at once: a chunk freed was made again within
+/// milliseconds, so freeing it saved nothing (RTX 3050 Laptop 4 GB, 16 GB:
+/// median 6.8 -> 9.1 fps; ImTaneax/VIctory-RTX3050-4gb, GPL-3.0).
+fn spare_floor() -> bool {
+    crate::toggled!("VICTORY_SPARE_FLOOR")
 }
 
 /// Whether spares are kept, down to [`SPARE_MOST`], under memory pressure:
@@ -3816,7 +3831,7 @@ pub(crate) fn drop_spare_chunks() {
 /// Returns the bytes freed; zero if the pools were already empty.
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
-    let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit(), spare_floor());
     let mut freed: Vec<(Chunk, u64)> = Vec::new();
     for pool in [&SPARE, &SPARE_SHARED] {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -20211,15 +20226,23 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn spares_are_trimmed_to_a_hot_floor_while_memory_is_short() {
         use crate::host::{SPARE_FLOOR, SPARE_MOST, spare_trim_to};
         // Plenty free: the usual line.
-        assert_eq!(spare_trim_to(true, false), SPARE_MOST);
+        assert_eq!(spare_trim_to(true, false, false), SPARE_MOST);
         // Memory short, commit fine: the hot floor stays, so each second's
         // first copies reuse a chunk instead of allocating anew (on a 16 GB
         // PC the memory pressure never clears; wiping whole at 1 Hz, #1520).
-        assert_eq!(spare_trim_to(false, false), SPARE_FLOOR);
+        assert_eq!(spare_trim_to(false, false, false), SPARE_FLOOR);
         // Memory short and commit critical: everything goes, as before.
-        assert_eq!(spare_trim_to(false, true), 0);
+        assert_eq!(spare_trim_to(false, true, false), 0);
         // Commit critical wins over plenty free: it is the harder state.
-        assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+        assert_eq!(spare_trim_to(true, true, false), SPARE_MOST);
+    }
+
+    #[test]
+    fn the_spare_floor_keeps_enough_chunks_that_pressure_does_not_remake_them() {
+        use crate::host::{SPARE_FLOOR_KEPT, SPARE_MOST, spare_trim_to};
+        assert_eq!(spare_trim_to(false, false, true), SPARE_FLOOR_KEPT[0]);
+        assert_eq!(spare_trim_to(false, true, true), SPARE_FLOOR_KEPT[1]);
+        assert_eq!(spare_trim_to(true, false, true), SPARE_MOST.max(SPARE_FLOOR_KEPT[0]));
     }
 
     #[test]
