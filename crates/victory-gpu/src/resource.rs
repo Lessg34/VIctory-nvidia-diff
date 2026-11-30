@@ -3953,7 +3953,7 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
 /// The addresses of the oldest of `copies` (address, last use, bytes),
 /// sorted, whose bytes first cover `need`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+pub(crate) fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
     copies.sort_by_key(|&(_, used, _)| used);
     let mut sum = 0u64;
     let mut out: Vec<usize> = copies
@@ -4029,10 +4029,10 @@ fn dead_rt_reclaimable(
 }
 
 /// Records `(frame, now_ms)` at most once per second and returns the frame
-/// number `idle_ms` ago from the 120-second ring, shared by [`slot_evict`] and
-/// [`reclaim_dead_render_targets`].
+/// number `idle_ms` ago from the 120-second ring, shared by [`slot_evict`],
+/// [`reclaim_dead_render_targets`] and `crate::shadow`'s `let_go_shown`.
 #[cfg(windows)]
-fn record_frame_ring(frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
+pub(crate) fn record_frame_ring(frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());

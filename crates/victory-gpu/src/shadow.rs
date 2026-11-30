@@ -5673,10 +5673,11 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle() {
+pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -5684,7 +5685,6 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
             .iter()
@@ -5714,6 +5714,195 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+    let_go_shown(video, idle_ms, IDLE_FRAMES);
+}
+
+/// `VICTORY_L0_SLOT_EVICT`: under pressure on the PC's memory shared with the
+/// card ([`crate::residency::shared_pressured`]) or on its own
+/// ([`crate::residency::pressured`]), the descriptor slots that alone keep an
+/// idle window from [`let_go_idle`] go back to null ([`let_go_shown`]), and the
+/// next sweep lets the window go; a draw's table or the pass over the heap
+/// makes a slot again when it is read. Upstream's `VICTORY_SLOT_EVICT` does
+/// this for textures only. On by default under 24 GiB of RAM
+/// ([`crate::residency::small_host_ram`]), `0` or `1` decides. From
+/// Dipuuu111/VIctory-NVIDIA-Lite 0673ea2d, 9fa00968 and 5731c480: with its
+/// `Weak` buffer sweep, shared GPU memory at a loading screen on a 16 GB
+/// laptop went from 6.6 to 4.9 GB.
+fn l0_slot_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_L0_SLOT_EVICT").map_or_else(crate::residency::small_host_ram, |v| v != "0")
+    })
+}
+
+/// Most bytes of windows [`let_go_shown`] frees the slots of in one sweep.
+const SHOWN_MOST: u64 = 256 << 20;
+
+/// What [`let_go_shown`] aims to let go in one sweep: down to 68 % of the
+/// shared budget (`shared`: budget, use) under its pressure, [`SHOWN_MOST`]
+/// under the PC's own, never more than that.
+fn shown_to_let_go(shared: Option<(u64, u64)>, shared_pressured: bool, host_pressured: bool) -> u64 {
+    if host_pressured {
+        return SHOWN_MOST;
+    }
+    match shared {
+        Some((budget, used)) if shared_pressured && budget > 0 => {
+            used.saturating_sub((u128::from(budget) * 68 / 100) as u64).min(SHOWN_MOST)
+        }
+        _ => 0,
+    }
+}
+
+/// Of idle windows only slots keep (host buffer, last use, bytes, whether a
+/// slot of it is one shaders pick by index, whether none of its title memory
+/// is mapped), the oldest that cover `need`. A slot picked by index has no
+/// draw to make it again before a shader reads it, only the pass over the
+/// heap: such a window goes only when no read through it could be right.
+fn shown_victims(windows: Vec<(usize, u64, u64, bool, bool)>, need: u64) -> Vec<usize> {
+    let copies = windows
+        .into_iter()
+        .filter(|&(_, _, _, indexed, unmapped)| !indexed || unmapped)
+        .map(|(raw, used, bytes, ..)| (raw, used, bytes))
+        .collect();
+    crate::resource::oldest_covering(copies, need)
+}
+
+/// Since the start: windows whose slots [`let_go_shown`] put back to null, their bytes, the slots.
+static SHOWN_LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`l0_slot_evict`]: windows idle by [`let_go_idle`]'s measure (`idle_ms`,
+/// `frames`) that only title slots keep, slots no draw's table showed since
+/// then, have those slots put back to null.
+fn let_go_shown(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+    if !l0_slot_evict() {
+        return;
+    }
+    let now_ms = crate::host::now_ms();
+    let frame = crate::frame::current();
+    let cutoff = crate::resource::record_frame_ring(frame, now_ms, idle_ms);
+    let shared = video.map(|[_, _, budget, used]| (budget, used));
+    let need = shown_to_let_go(shared, crate::residency::shared_pressured(), crate::residency::pressured());
+    let (true, Some(cutoff)) = (need > 0, cutoff) else {
+        return;
+    };
+    let mut idle: Vec<(usize, u64, u64, u64)> = Vec::new();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for s in map.values() {
+            let used = s.used.load(Ordering::Relaxed);
+            if Arc::strong_count(s) == 1
+                && s.card.is_none()
+                && !s.mapped
+                && s.place.is_none()
+                && crate::host::long_ago(used, idle_ms, frames)
+                && crate::host::references(&s.buffer) > 1
+            {
+                idle.push((windows::core::Interface::as_raw(&s.buffer) as usize, used, s.start, s.len));
+            }
+        }
+    }
+    if idle.is_empty() {
+        return;
+    }
+    let raws: std::collections::HashSet<usize> = idle.iter().map(|&(raw, ..)| raw).collect();
+    let mut slots = crate::descriptor::evictable_window_slots(&raws, frame, cutoff);
+    let mut bytes_of = std::collections::HashMap::new();
+    let shown: Vec<(usize, u64, u64, bool, bool)> = idle
+        .into_iter()
+        .filter_map(|(raw, used, start, len)| {
+            let indexed = slots.get(&raw)?.1;
+            let unmapped = indexed && crate::texture::mapped_bytes(start as *const u8, len as usize) == 0;
+            bytes_of.insert(raw, len);
+            Some((raw, used, len, indexed, unmapped))
+        })
+        .collect();
+    let candidates = shown.len();
+    let (mut went, mut bytes, mut reset) = (0u64, 0u64, 0u64);
+    for raw in shown_victims(shown, need) {
+        let Some((of, _)) = slots.remove(&raw) else {
+            continue;
+        };
+        let n = crate::descriptor::evict_window_slots(raw, &of);
+        reset += n;
+        if n == of.len() as u64 {
+            went += 1;
+            bytes += bytes_of.get(&raw).copied().unwrap_or(0);
+        }
+    }
+    if reset == 0 {
+        return;
+    }
+    let this = [went, bytes, reset];
+    let all = [0, 1, 2].map(|i| SHOWN_LET_GO[i].fetch_add(this[i], Ordering::Relaxed) + this[i]);
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_LOG.load(Ordering::Relaxed);
+    if now_ms >= last + 5_000
+        && LAST_LOG.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            windows = went,
+            mib = bytes >> 20,
+            slots = reset,
+            candidates,
+            need_mib = need >> 20,
+            shared_used_mib = shared.map_or(0, |(_, used)| used >> 20),
+            shared_budget_mib = shared.map_or(0, |(budget, _)| budget >> 20),
+            all_windows = all[0],
+            all_mib = all[1] >> 20,
+            all_slots = all[2],
+            "idle L0 windows kept only by descriptor slots: slots back to null, the next sweep lets the windows go (VICTORY_L0_SLOT_EVICT)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::{SHOWN_MOST, shown_to_let_go, shown_victims};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn shared_pressure_aims_at_68_percent_of_the_budget_a_sweep_at_a_time() {
+        let budget = 7000 * MIB;
+        assert_eq!(shown_to_let_go(Some((budget, 4700 * MIB)), true, false), 0);
+        assert_eq!(shown_to_let_go(Some((budget, 4800 * MIB)), true, false), 40 * MIB);
+        assert_eq!(shown_to_let_go(Some((budget, 6500 * MIB)), true, false), SHOWN_MOST);
+    }
+
+    #[test]
+    fn nothing_is_let_go_without_pressure_or_numbers() {
+        assert_eq!(shown_to_let_go(Some((7000 * MIB, 6500 * MIB)), false, false), 0);
+        assert_eq!(shown_to_let_go(Some((0, 6500 * MIB)), true, false), 0);
+        assert_eq!(shown_to_let_go(None, true, false), 0);
+    }
+
+    #[test]
+    fn host_pressure_lets_go_the_most_of_a_sweep() {
+        assert_eq!(shown_to_let_go(None, false, true), SHOWN_MOST);
+        assert_eq!(shown_to_let_go(Some((7000 * MIB, 4000 * MIB)), false, true), SHOWN_MOST);
+    }
+
+    #[test]
+    fn the_oldest_idle_windows_go_first_until_the_need_is_covered() {
+        let windows = vec![
+            (0x300, 30, 4 * MIB, false, false),
+            (0x100, 10, 4 * MIB, false, false),
+            (0x200, 20, 4 * MIB, false, false),
+        ];
+        assert_eq!(shown_victims(windows.clone(), 6 * MIB), vec![0x100, 0x200]);
+        assert_eq!(shown_victims(windows.clone(), 4 * MIB), vec![0x100]);
+        assert_eq!(shown_victims(windows, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_window_picked_by_index_goes_only_when_its_memory_is_unmapped() {
+        let windows = vec![
+            (0x100, 10, 4 * MIB, true, false),
+            (0x200, 20, 4 * MIB, true, true),
+            (0x300, 30, 4 * MIB, false, false),
+        ];
+        assert_eq!(shown_victims(windows, u64::MAX), vec![0x200, 0x300]);
     }
 }
 

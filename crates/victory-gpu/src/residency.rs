@@ -348,6 +348,40 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the PC's memory shared with the card (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`, the L0
+/// heaps; Windows caps it at half the RAM whatever the pagefile) is pressed: from 78 % of its
+/// budget, until under 70 % again. (From Dipuuu111/VIctory-NVIDIA-Lite 79777405.)
+fn next_shared_pressure(was: bool, budget: u64, used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let line = if was { 70 } else { 78 };
+    u128::from(used) * 100 >= u128::from(budget) * line
+}
+
+/// Called by the once-per-second sweep with `Host::video_memory`'s numbers; without them the
+/// last state stays.
+pub(crate) fn note_shared(memory: Option<[u64; 4]>) {
+    let Some([_, _, budget, used]) = memory else { return };
+    let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+    let now = next_shared_pressure(was, budget, used);
+    if now != was {
+        SHARED_PRESSURED.store(now, Ordering::Relaxed);
+        tracing::info!(
+            pressured = now,
+            shared_used_mib = used >> 20,
+            shared_budget_mib = budget >> 20,
+            "shared GPU memory pressure"
+        );
+    }
+}
+
+pub(crate) fn shared_pressured() -> bool {
+    SHARED_PRESSURED.load(Ordering::Relaxed)
+}
+
 /// How long host copies of placed textures whose title memory is no longer
 /// mapped may stay cached, when the PC's own memory is tight: 5 s below a
 /// quarter of RAM (at most 16 GiB left), 1 s below 8 GiB. `None`: enough
@@ -915,5 +949,16 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn shared_pressure_starts_at_78_percent_and_ends_under_70() {
+        let budget = 100 * MIB;
+        assert!(!next_shared_pressure(false, budget, 77 * MIB));
+        assert!(next_shared_pressure(false, budget, 78 * MIB));
+        assert!(next_shared_pressure(true, budget, 70 * MIB));
+        assert!(!next_shared_pressure(true, budget, 69 * MIB));
+        assert!(!next_shared_pressure(true, 0, 69 * MIB));
+        assert!(!next_shared_pressure(false, 0, u64::MAX));
     }
 }

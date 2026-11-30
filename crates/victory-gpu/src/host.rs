@@ -944,10 +944,11 @@ fn sweep() {
     crate::shadow::trim_snapshot_pool(pressured);
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
+    crate::residency::note_shared(video);
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
+    crate::shadow::let_go_idle(video);
     crate::texture::let_go_idle();
     if !reclaimed_request {
         crate::resource::let_go_idle();

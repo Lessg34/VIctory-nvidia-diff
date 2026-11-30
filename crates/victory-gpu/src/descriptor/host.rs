@@ -4718,6 +4718,18 @@ impl HostHeap {
         Some(true)
     }
 
+    /// [`HostHeap::texture_slot_evicted`] of a slot showing a host window of
+    /// title memory (`crate::shadow`, `VICTORY_L0_SLOT_EVICT`). The slot goes
+    /// in the written set, so the next pass over the heap's buffer views
+    /// makes it again (stride included) rather than at its turn in the round.
+    pub(crate) fn buffer_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize) -> Option<bool> {
+        let evicted = self.texture_slot_evicted(slot, raw)?;
+        if evicted {
+            self.changed.put(slot.index);
+        }
+        Some(evicted)
+    }
+
     /// [`HostHeap::texture_slot_evicted`] by index alone, for dead render
     /// targets' slots (`evict_dead_rt_slots`).
     /// When `expected_raw` is `Some(raw)`, the slot is only unmade if it still

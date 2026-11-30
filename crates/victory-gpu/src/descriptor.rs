@@ -2291,6 +2291,65 @@ pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot]) -
     (n, changed)
 }
 
+/// For `crate::shadow`'s `let_go_shown` (`VICTORY_L0_SLOT_EVICT`): of the host
+/// windows of title memory `raws`, those that only title slots show, none of
+/// which a draw's table showed after frame `cutoff`
+/// ([`host::HostHeap::slots_showing`]), with those slots and whether one of
+/// them is picked by index. A window a dynamic or sampler slot shows is left out.
+#[cfg(windows)]
+pub(crate) fn evictable_window_slots(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, (Vec<EvictionSlot>, bool)> {
+    let mut found: std::collections::HashMap<usize, (Vec<EvictionSlot>, bool)> = std::collections::HashMap::new();
+    let mut blocked = std::collections::HashSet::new();
+    {
+        // (The heaps stay while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: a registered heap, live while the lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for (index, raw, key, ok, lately, indexed) in host.slots_showing(raws, frame, cutoff) {
+                if lately || (!ok && !indexed) {
+                    blocked.insert(raw);
+                    continue;
+                }
+                let entry = found.entry(raw).or_default();
+                entry.0.push(EvictionSlot { heap: at, heap_id: host.id(), index, indexed, key });
+                entry.1 |= indexed;
+            }
+        }
+    }
+    found.retain(|raw, _| !blocked.contains(raw));
+    found
+}
+
+/// Puts the slots [`evictable_window_slots`] found showing host window `raw`
+/// back to null ([`host::HostHeap::buffer_slot_evicted`]). How many were; a
+/// slot busy or changed since stays as it is.
+#[cfg(windows)]
+pub(crate) fn evict_window_slots(raw: usize, slots: &[EvictionSlot]) -> u64 {
+    let mut n = 0;
+    for slot in slots {
+        // (The heap stays while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(slot.heap as *const Heap) };
+        if let Some(Some(host)) = heap.host.get()
+            && host.buffer_slot_evicted(slot, raw) == Some(true)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
 #[cfg(all(test, windows))]
 pub(crate) fn with_texture_eviction_heap<T>(test: impl FnOnce(usize, &host::HostHeap) -> T) -> T {
     #[repr(C)]
