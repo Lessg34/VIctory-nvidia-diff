@@ -965,10 +965,13 @@ impl<T> Default for HeapRanges<T> {
 }
 
 /// Descriptor-derived references belong to the heap that produced them.
+/// Weak: a heap that is not swept again after a scene change would otherwise
+/// keep its last windows alive in shared GPU memory (4+ GB on a 16 GB laptop
+/// across loading screens; Dipuuu111/VIctory-NVIDIA-Lite 0aca5809, GPL-3.0).
 #[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: HeapRanges<std::sync::Weak<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
@@ -1942,11 +1945,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         crate::host::log_removal_context();
     }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
+        let range = shows.map(|((shadow, from, to), written)| {
+            let weak = std::sync::Arc::downgrade(&shadow);
             if written {
-                unordered.push(range.clone());
+                unordered.push((shadow, from, to));
             }
-            range
+            (weak, from, to)
         });
         ranges.set(index, range);
     }
@@ -1959,11 +1963,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
+    for (weak, from, to) in ranges.ranges() {
+        let Some(shadow) = weak.upgrade() else { continue };
         views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = std::sync::Arc::as_ptr(&shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| {
-            crate::shadow::heap_used(shadow);
+            crate::shadow::heap_used(&shadow);
             (shadow.clone(), *from, *to)
         });
         span.1 = span.1.min(*from);
