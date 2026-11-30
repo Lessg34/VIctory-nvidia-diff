@@ -3081,6 +3081,11 @@ void main() {
         let read_wait_before = LATE_WAITED[WHY_READ].load(Ordering::Relaxed);
         let mut submit_us = Vec::with_capacity(ROUNDS);
         let mut kept = Vec::new();
+        // Card steps are taken only while `flight` is still in the air when
+        // `pass` is sent (`card_steps`: nothing blocking, nothing to do). On
+        // a slow or software card (CI's WARP) a flight can land first; that
+        // round's fills are then done on the CPU, which is right too.
+        let mut card_rounds = 0usize;
 
         for round in 0..ROUNDS {
             for i in 0..0x100usize {
@@ -3139,12 +3144,22 @@ void main() {
             pass.keep(&out_buf);
             pass.close();
 
+            let in_air = !line().blocking().is_empty();
+            let (fills_at, refused_at) = (DONE[0].load(Ordering::Relaxed), DONE[3].load(Ordering::Relaxed));
             let t0 = std::time::Instant::now();
             let num = host.execute_own(&pass);
             submit_us.push(t0.elapsed().as_micros() as u64);
 
             settle_now(WHY_SYNC);
             assert!(FINISHED.load(Ordering::Acquire) >= num);
+            let round_fills = DONE[0].load(Ordering::Relaxed) - fills_at;
+            let round_refused = DONE[3].load(Ordering::Relaxed) - refused_at;
+            // Landed before `pass` was sent: nothing can be taken. In the
+            // air: taken whole, unless it landed in between.
+            let taken = if shared_on { round_fills == 2 } else { round_refused == 1 };
+            assert!(taken || (round_fills, round_refused) == (0, 0), "round {round}: {round_fills} card fills, {round_refused} refused");
+            assert!(in_air || !taken, "round {round}: card steps without a flight in the air");
+            card_rounds += usize::from(taken);
             // SAFETY: flight and pass have landed.
             let got = unsafe { std::slice::from_raw_parts(out_data.cast_const(), 96) };
             let want0: Vec<u8> = (0..0x20usize)
@@ -3181,14 +3196,16 @@ void main() {
         let total_us: u64 = submit_us.iter().sum();
         eprintln!(
             "[RTX bench mode={mode}] rounds={ROUNDS} median_submit={median_us} us total_submit={total_us} us \
-             card_fills={fills_done} refused={refused} read_wait={read_wait_us} us samples_us={submit_us:?}"
+             card_fills={fills_done} refused={refused} read_wait={read_wait_us} us rounds_in_the_air={card_rounds} \
+             samples_us={submit_us:?}"
         );
+        assert!(card_rounds > 0, "no round sent `pass` while its flight was in the air: nothing was checked");
         if shared_on {
             assert_eq!(refused, 0, "expected 0 refusals with VICTORY_SCRATCH_SHARED=1");
-            assert_eq!(fills_done, (ROUNDS * 2) as u64, "expected 2 GPU fills per round");
+            assert_eq!(fills_done, (card_rounds * 2) as u64, "expected 2 GPU fills per round with a flight in the air");
             assert_eq!(read_wait_us, 0, "expected 0 us WHY_READ wait with VICTORY_SCRATCH_SHARED=1");
         } else {
-            assert_eq!(refused, ROUNDS as u64, "expected 1 refusal per round with VICTORY_SCRATCH_SHARED=0");
+            assert_eq!(refused, card_rounds as u64, "expected 1 refusal per round with a flight in the air with VICTORY_SCRATCH_SHARED=0");
             assert_eq!(fills_done, 0);
         }
     }
