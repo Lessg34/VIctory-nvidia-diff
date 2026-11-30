@@ -82,6 +82,8 @@ pub(crate) struct Census {
     /// Pages of sections (or files) at console addresses, and at host ones.
     pub(crate) mapped: [u64; 2],
     pub(crate) image: u64,
+    /// Private regions of exactly 32 MiB at host addresses: the slabs the NVIDIA driver records command lists into.
+    pub(crate) slabs: u64,
     /// The largest regions at host addresses: address, bytes, kind.
     pub(crate) biggest: Vec<(usize, u64, Kind)>,
 }
@@ -99,6 +101,9 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
             (Kind::Mapped, true) => c.mapped[0] += r.size,
             (Kind::Mapped, false) => c.mapped[1] += r.size,
             (Kind::Image, _) => c.image += r.size,
+        }
+        if !title && r.kind == Kind::Private && r.size == 32 << 20 {
+            c.slabs += 1;
         }
         if !title && r.kind != Kind::Image {
             let at = c.biggest.partition_point(|&(_, b, _)| b >= r.size);
@@ -346,7 +351,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes; 32 MiB private slabs {}; largest at host addresses: {}{heaps}",
         mb(private),
         mb(working),
         mb(seen),
@@ -377,6 +382,7 @@ fn log() {
         mb(lists_held_bytes),
         mb(found),
         mb(private.saturating_sub(found)),
+        census.slabs,
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
 }
