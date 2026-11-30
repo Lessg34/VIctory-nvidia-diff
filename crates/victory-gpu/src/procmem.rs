@@ -319,7 +319,7 @@ fn log() {
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
     let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
-    let found = census.private[0] + census.mapped[0] + ours;
+    let found = census.private[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
