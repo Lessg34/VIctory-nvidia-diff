@@ -12959,7 +12959,7 @@ impl HostList {
                 }
                 batch.flush_copy();
                 batch.fill();
-                batch.title_written();
+                batch.title_written_at(dst, len);
                 batch.copy = Some((dst, src, len));
                 if !join_copies() {
                     batch.flush_copy();
@@ -13008,7 +13008,7 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
@@ -13175,6 +13175,8 @@ static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atom
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// `VICTORY_WRITTEN_RANGE`: title writes taken by their range, refreshed copies they dropped, and kept.
+static WRITTEN_RANGE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Since the last frame-rate line, of the refreshes in front of submissions
 /// ([`refresh_front`]): nanoseconds sifting out those known to copy nothing
@@ -13293,6 +13295,13 @@ impl Split {
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let wr: [f64; 3] = std::array::from_fn(|i| WRITTEN_RANGE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if wr[0] > 0.0 {
+        tracing::info!(
+            "title writes taken by their range per frame (VICTORY_WRITTEN_RANGE=1): {:.1}, dropping {:.1} refreshed copies and keeping {:.0}",
+            wr[0], wr[1], wr[2]
+        );
+    }
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
@@ -14070,6 +14079,27 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.textures.clear();
+    }
+
+    /// [`Batch::title_written`] for a step that writes `[dst, dst + len)` of
+    /// title memory and nothing else (`VICTORY_WRITTEN_RANGE=1`): only the
+    /// copies whose refreshed span meets that range are asked about again.
+    /// Clearing them all made every later step ask about every copy again,
+    /// most of them static buffers the write never touched (open world: ~26
+    /// such writes a frame dropped 19 copies and kept 5,600; submitting
+    /// thread median 85 -> 75 ms; ZigZagBoi1/ScarlettPort 77f518f, GPL-3.0).
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        if !crate::asked_for!("VICTORY_WRITTEN_RANGE") {
+            return self.title_written();
+        }
+        self.flush();
+        let end = dst.saturating_add(len);
+        let before = self.ahead.len();
+        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
+        WRITTEN_RANGE[0].fetch_add(1, Ordering::Relaxed);
+        WRITTEN_RANGE[1].fetch_add((before - self.ahead.len()) as u64, Ordering::Relaxed);
+        WRITTEN_RANGE[2].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
         self.textures.clear();
     }
 
