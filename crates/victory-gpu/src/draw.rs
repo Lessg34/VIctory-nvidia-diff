@@ -1847,7 +1847,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Meanwhile what shaders write through the one is not in the other
     // before the copy back and a refresh, a frame late.
     if !all && crate::shadow::grow() && crate::shadow::any_taken_over() {
-        slots.extend(ranges.slots_where(|copy| copy.is_taken_over()));
+        slots.extend(ranges.slots_where(|copy| copy.upgrade().is_some_and(|copy| copy.is_taken_over())));
         slots.sort_unstable();
         slots.dedup();
     }
