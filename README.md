@@ -1,3 +1,20 @@
+# VIctory-8GB
+
+**A fork of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(release `v2026.11.30.02`) for cards with 8 GB of video memory.** On a card whose budget is
+6.5 to 8 GiB the layer shares the card's memory out itself; a crash while loading is fixed;
+PlayStation pads get their own button pictures. On an RTX 4060 8 GB the city runs at 17 to 19
+rendered frames a second (Series S profile, 1080p shown at 1440p, DLSS Quality), 33 shown with
+DLSS frame generation. What changed, how it was measured and what is not solved:
+**[docs/8gb.md](docs/8gb.md)**. Start it with `.\scripts\play-8gb.ps1 -Exe <your dump's exe>`.
+
+**Looking for a team:** testers with 8 GB cards, people who write Rust or Direct3D 12, anyone
+who likes measuring. Say hello in this repository's Discussions; see
+[Join in](docs/8gb.md#join-in).
+
+Everything below is upstream's README, unchanged. Problems with this fork's own changes belong
+in this repository's issues, not upstream's.
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
