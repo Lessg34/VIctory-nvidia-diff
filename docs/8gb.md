@@ -10,7 +10,7 @@ Everything else is that project's work and its README applies unchanged.
 ## Measured on one PC
 
 GeForce RTX 4060 8 GB, Core i9-12900K, 32 GB, Windows 11, driver 621.40. The same save and the
-same recorded pad route every run: the city at night, on foot. Series S profile, the scene at
+same recorded pad route every run: the city at night, on foot. Series S profile, the scene
 at 1280x720 brought to 1920x1080 by DLSS Quality (that profile's own size, whatever `--res` says;
 the window shows it on a 1440p screen), no frame generation unless said. Until 2026-12-01 this page
 called that "1080p shown at 1440p", which it is not.
