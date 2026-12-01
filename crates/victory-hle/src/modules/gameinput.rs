@@ -36,6 +36,29 @@ mod playstation;
 #[cfg(any(windows, test))]
 mod generic;
 
+/// Whether the pad the title is given is a PlayStation one, as things stand
+/// at the start: one is connected, such pads are read (`VICTORY_DUALSENSE`
+/// is not 0, CONTROLS is not KEYBOARD) and, unless they are read beside
+/// XInput's (`VICTORY_DUALSENSE=1`), XInput lists no pad. The prompts then
+/// show its buttons.
+#[cfg(windows)]
+pub fn playstation_pad_read() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    let xinput = || {
+        (0..PADS as u32).any(|slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            unsafe { XInputGetState(slot, &mut state) == 0 }
+        })
+    };
+    match playstation::mode() {
+        playstation::Mode::Off => false,
+        _ if controls() == Controls::Keyboard => false,
+        playstation::Mode::Both => playstation::present(),
+        playstation::Mode::Auto => playstation::present() && !xinput(),
+    }
+}
+
 /// `victory pads`: the pads XInput lists, then what each generic HID pad
 /// sends for `seconds` (its button numbers, for `VICTORY_PAD_BUTTONS`).
 #[cfg(windows)]
@@ -417,6 +440,9 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The trigger motors' levels (an Xbox pad's impulse triggers): only a
+    /// DualSense read over HID has something for them, its adaptive triggers.
+    fn trigger_rumble(&mut self, _slot: usize, _left: u16, _right: u16) {}
 }
 
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
@@ -680,8 +706,10 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
+            // Low and high frequency; a pad's trigger motors too (the
+            // title sends their levels either way: a DualSense's adaptive
+            // triggers take them).
+            rumble_motors: if index < PADS { 0xF } else if index == FALLBACK { 0x3 } else { 0 },
             ..Default::default()
         };
         Device {
@@ -1647,23 +1675,34 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left, right] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    if left > 0.0 || right > 0.0 {
+        // (once: whether the title drives the trigger motors at all)
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| {
+            tracing::info!(left, right, low, high, "the title drives the pad's trigger motors (a DualSense's adaptive triggers follow them)");
+        });
+    }
     let mut source = lock(&device.hub().source);
     if one_pad {
         // The one pad is every host pad.
         for slot in 0..PADS {
             if source.pad(slot).is_some() {
                 source.rumble(slot, speed(low), speed(high));
+                source.trigger_rumble(slot, speed(left), speed(right));
             }
         }
     } else {
         source.rumble(device.index, speed(low), speed(high));
+        if device.index < PADS {
+            source.trigger_rumble(device.index, speed(left), speed(right));
+        }
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -4025,6 +4064,14 @@ mod host {
                 } else {
                     XInputSetState(slot as u32, &speeds);
                 }
+            }
+        }
+
+        fn trigger_rumble(&mut self, slot: usize, left: u16, right: u16) {
+            if let Some(id) = self.hid_slots[slot]
+                && id & super::generic::ID == 0
+            {
+                super::playstation::triggers(id, left, right);
             }
         }
     }

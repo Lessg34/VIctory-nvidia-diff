@@ -123,6 +123,179 @@ const ROW_EMS: f64 = 1.05;
 
 const WHITE: [u8; 4] = [0xFF; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
+/// A PlayStation pad's face buttons: their body, and the colours of their
+/// signs.
+const DARK: [u8; 4] = [0x1A, 0x1A, 0x1E, 0xFF];
+const CROSS: [u8; 4] = [0x7C, 0xB2, 0xE8, 0xFF];
+const CIRCLE: [u8; 4] = [0xFF, 0x66, 0x66, 0xFF];
+const SQUARE: [u8; 4] = [0xFF, 0x69, 0xF8, 0xFF];
+const TRIANGLE: [u8; 4] = [0x40, 0xE2, 0xA0, 0xFF];
+
+/// What the icon movie's pictures are redrawn as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pictures {
+    /// The keys the keyboard's stand-in gamepad binds to each control.
+    Keys,
+    /// A PlayStation pad's buttons where they differ from the title's own
+    /// (an Xbox pad's): the four signs, L1 to R3, Options and the touchpad.
+    /// Sticks and the D-pad keep the title's pictures.
+    PlayStation,
+}
+
+/// What a PlayStation button's picture has in front of its back.
+enum Front {
+    /// A sign in its colour.
+    Sign(Vec<Contour>, [u8; 4]),
+    /// Letters, in black.
+    Text(&'static str),
+}
+
+// Inside one icon cell, so the conversion keeps the value.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a position inside one icon cell"
+)]
+fn twip(value: f64) -> i32 {
+    value.round() as i32
+}
+
+/// The closed outline through `corners`, in twips.
+fn polygon(corners: &[[f64; 2]]) -> Contour {
+    let point = |[x, y]: [f64; 2]| Point {
+        x: twip(x),
+        y: twip(y),
+    };
+    Contour {
+        start: point(corners[0]),
+        edges: corners[1..]
+            .iter()
+            .chain(&corners[..1])
+            .map(|&corner| Edge::Line(point(corner)))
+            .collect(),
+    }
+}
+
+/// A circle about the cell's middle: clockwise for an outline, the other
+/// way round for a hole in one.
+fn circle(radius: f64, clockwise: bool) -> Contour {
+    const PARTS: u32 = 8;
+    let middle = f64::from(CELL_TWIPS) / 2.0;
+    let turn = if clockwise { 1.0 } else { -1.0 } * std::f64::consts::TAU / f64::from(PARTS);
+    let at = |radius: f64, parts: f64| Point {
+        x: twip(middle + radius * (parts * turn).cos()),
+        y: twip(middle + radius * (parts * turn).sin()),
+    };
+    let control = radius / (std::f64::consts::PI / f64::from(PARTS)).cos();
+    Contour {
+        start: at(radius, 0.0),
+        edges: (0..PARTS)
+            .map(|part| Edge::Curve {
+                control: at(control, f64::from(part) + 0.5),
+                to: at(radius, f64::from(part + 1)),
+            })
+            .collect(),
+    }
+}
+
+/// A rectangle (left, top, right, bottom) with round corners, clockwise.
+fn rounded([left, top, right, bottom]: [i32; 4], radius: i32) -> Contour {
+    let (near_x, far_x) = (left + radius, right - radius);
+    let (near_y, far_y) = (top + radius, bottom - radius);
+    let point = |x, y| Point { x, y };
+    let corner = |cx, cy, x, y| Edge::Curve {
+        control: point(cx, cy),
+        to: point(x, y),
+    };
+    Contour {
+        start: point(near_x, top),
+        edges: vec![
+            Edge::Line(point(far_x, top)),
+            corner(right, top, right, near_y),
+            Edge::Line(point(right, far_y)),
+            corner(right, bottom, far_x, bottom),
+            Edge::Line(point(near_x, bottom)),
+            corner(left, bottom, left, far_y),
+            Edge::Line(point(left, near_y)),
+            corner(left, top, near_x, top),
+        ],
+    }
+}
+
+/// A PlayStation pad's picture of the one control an icon shows: its back
+/// and that back's colour, and what is in front. `None` for the icons that
+/// keep the title's picture.
+fn playstation(controls: &[PadControl]) -> Option<(Vec<Contour>, [u8; 4], Front)> {
+    use PadControl as C;
+    let &[control] = controls else {
+        return None;
+    };
+    let middle = f64::from(CELL_TWIPS) / 2.0;
+    // Corners about the cell's middle, moved `down`.
+    let placed = |corners: &[[f64; 2]], down: f64| {
+        let moved: Vec<[f64; 2]> = corners
+            .iter()
+            .map(|[x, y]| [middle + x, middle + down + y])
+            .collect();
+        polygon(&moved)
+    };
+    let disc = || vec![circle(590.0, true)];
+    let sign = |contours, colour| Some((disc(), DARK, Front::Sign(contours, colour)));
+    let text = |text| Some((vec![cap()], WHITE, Front::Text(text)));
+    match control {
+        C::A => {
+            // A plus of two bars, turned an eighth.
+            let (l, h) = (310.0, 52.0);
+            let plus = [
+                [-h, -l], [h, -l], [h, -h], [l, -h], [l, h], [h, h],
+                [h, l], [-h, l], [-h, h], [-l, h], [-l, -h], [-h, -h],
+            ];
+            let turned: Vec<[f64; 2]> = plus
+                .iter()
+                .map(|[x, y]| {
+                    let part = std::f64::consts::FRAC_1_SQRT_2;
+                    [(x - y) * part, (x + y) * part]
+                })
+                .collect();
+            sign(vec![placed(&turned, 0.0)], CROSS)
+        }
+        C::B => sign(vec![circle(335.0, true), circle(240.0, false)], CIRCLE),
+        C::X => {
+            let square = |half: f64| [[-half, -half], [half, -half], [half, half], [-half, half]];
+            let mut hole = square(195.0);
+            hole.reverse();
+            sign(vec![placed(&square(290.0), 0.0), placed(&hole, 0.0)], SQUARE)
+        }
+        C::Y => {
+            let triangle = |radius: f64| {
+                [-90.0_f64, 30.0, 150.0].map(|degrees| {
+                    let angle = degrees.to_radians();
+                    [radius * angle.cos(), radius * angle.sin()]
+                })
+            };
+            let mut hole = triangle(200.0);
+            hole.reverse();
+            sign(vec![placed(&triangle(390.0), 50.0), placed(&hole, 50.0)], TRIANGLE)
+        }
+        C::LeftShoulder => text("L1"),
+        C::LeftTrigger => text("L2"),
+        C::RightShoulder => text("R1"),
+        C::RightTrigger => text("R2"),
+        C::LeftStick => Some((disc(), WHITE, Front::Text("L3"))),
+        C::RightStick => Some((disc(), WHITE, Front::Text("R3"))),
+        // Options: three bars.
+        C::Menu => {
+            let bar = |top: f64| polygon(&[[380.0, top], [900.0, top], [900.0, top + 90.0], [380.0, top + 90.0]]);
+            Some((vec![cap()], WHITE, Front::Sign(vec![bar(400.0), bar(595.0), bar(790.0)], BLACK)))
+        }
+        // The touchpad (its click; Create does the same): a wide plate.
+        C::View => Some((
+            vec![rounded([90, 330, 1190, 950], 170)],
+            WHITE,
+            Front::Sign(vec![rounded([175, 415, 1105, 865], 100)], DARK),
+        )),
+        _ => None,
+    }
+}
 
 /// A position in ems, x right; y up from the baseline in a glyph, down from
 /// the first row's baseline once placed in a label.
@@ -212,25 +385,7 @@ fn labels_for(
 /// The key cap: a rounded square, clockwise.
 fn cap() -> Contour {
     let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
-    let (near, far) = (low + CAP_RADIUS_TWIPS, high - CAP_RADIUS_TWIPS);
-    let point = |x, y| Point { x, y };
-    let corner = |cx, cy, x, y| Edge::Curve {
-        control: point(cx, cy),
-        to: point(x, y),
-    };
-    Contour {
-        start: point(near, low),
-        edges: vec![
-            Edge::Line(point(far, low)),
-            corner(high, low, high, near),
-            Edge::Line(point(high, far)),
-            corner(high, high, far, high),
-            Edge::Line(point(near, high)),
-            corner(low, high, low, far),
-            Edge::Line(point(low, near)),
-            corner(low, low, near, low),
-        ],
-    }
+    rounded([low, low, high, high], CAP_RADIUS_TWIPS)
 }
 
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
@@ -378,12 +533,23 @@ pub(crate) enum Refusal {
 
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws key caps")
-)]
+#[cfg(test)]
 pub(crate) fn key_caps(
     movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    redraw(movie, Pictures::Keys, glyph)
+}
+
+/// `movie` with each known icon drawn as `pictures` has it: a key cap, or a
+/// PlayStation pad's button; letters are of `glyph`'s outlines.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook redraws the icons")
+)]
+pub(crate) fn redraw(
+    movie: &[u8],
+    pictures: Pictures,
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     let movie = Movie::parse(movie).ok_or(Refusal::NotIconMovie)?;
@@ -425,10 +591,18 @@ pub(crate) fn key_caps(
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
+    let texts = |controls: &[PadControl]| -> Vec<&'static str> {
+        match pictures {
+            Pictures::Keys => input_labels(controls).unwrap_or_default(),
+            Pictures::PlayStation => match playstation(controls) {
+                Some((_, _, Front::Text(text))) => vec![text],
+                _ => Vec::new(),
+            },
+        }
+    };
     for character in icons
         .iter()
-        .filter_map(|(controls, _)| input_labels(controls))
-        .flatten()
+        .flat_map(|(controls, _)| texts(controls))
         .flat_map(str::chars)
     {
         if asked.insert(character)
@@ -451,16 +625,35 @@ pub(crate) fn key_caps(
         {
             continue;
         }
-        let Some(keys) = input_labels(controls) else {
-            continue;
+        let (behind, behind_colour, before, before_colour) = match pictures {
+            Pictures::Keys => {
+                let Some(keys) = input_labels(controls) else {
+                    continue;
+                };
+                let Some(label) = label(&keys, &glyphs) else {
+                    continue;
+                };
+                (vec![cap()], WHITE, label, BLACK)
+            }
+            Pictures::PlayStation => match playstation(controls) {
+                Some((behind, colour, Front::Sign(sign, sign_colour))) => {
+                    (behind, colour, sign, sign_colour)
+                }
+                Some((behind, colour, Front::Text(text))) => {
+                    let Some(label) = label(&[text], &glyphs) else {
+                        continue;
+                    };
+                    (behind, colour, label, BLACK)
+                }
+                None => continue,
+            },
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
-        else {
+        let Some(label) = gfx::shape(*front, before_colour, &before) else {
             continue;
         };
         // Fill style 0, as the title's own shapes have it: with the cap's
         // colour as style 1, the first screen stayed black in one run.
-        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
+        bodies.push(gfx::shape(*back, behind_colour, &behind).ok_or(Refusal::Unreadable)?);
         bodies.push(label);
         for &shape in rest {
             bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
@@ -620,6 +813,82 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    #[test]
+    fn a_playstation_pad_gets_its_signs_and_names() {
+        use super::{CIRCLE, CROSS, DARK, Pictures, SQUARE, TRIANGLE, redraw};
+        let original = icon_movie(&known_icons());
+        let redrawn = redraw(&original, Pictures::PlayStation, &square).unwrap();
+        let before = shape_bodies(&original);
+        let after = shape_bodies(&redrawn);
+        let colour = |shape: u16| {
+            let body = after.iter().find(|(id, _)| *id == shape).unwrap().1;
+            <[u8; 4]>::try_from(&fill(body)[2..6]).unwrap()
+        };
+        let kept = |shape: u16| {
+            let find = |bodies: &[(u16, &[u8])]| bodies.iter().find(|(id, _)| *id == shape).unwrap().1.to_vec();
+            find(&before) == find(&after)
+        };
+        // Cross, circle, square and triangle: a dark body, the sign in its colour.
+        for (number, sign) in [(30, CROSS), (31, CIRCLE), (32, SQUARE), (33, TRIANGLE)] {
+            assert_eq!((colour(100 * number), colour(100 * number + 1)), (DARK, sign), "icon {number}");
+        }
+        // L1, L2, R1, R2, Options: black on a white cap; L3 and R3 on a white disc.
+        for number in [34, 35, 36, 37, 38, 16, 25] {
+            assert_eq!((colour(100 * number), colour(100 * number + 1)), ([0xFF; 4], [0, 0, 0, 0xFF]), "icon {number}");
+        }
+        // Sticks' and the D-pad's pictures stay the title's.
+        for number in [4, 8, 12, 17, 21, 29, 58] {
+            assert!(kept(100 * number) && kept(100 * number + 1), "icon {number}");
+        }
+    }
+
+    /// Writes every PlayStation picture's outlines (curves as short lines)
+    /// to the file `VICTORY_PICTURES_OUT` names, for a look at them.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "writes a file: set VICTORY_PICTURES_OUT"]
+    fn playstation_pictures_to_a_file() {
+        use super::{BLACK, Front, playstation};
+        use std::fmt::Write as _;
+        let fonts = super::font::Fonts::open();
+        let mut glyphs = HashMap::new();
+        for character in "LR123".chars() {
+            glyphs.insert(character, fonts.glyph(character).unwrap());
+        }
+        let mut out = String::new();
+        let write = |out: &mut String, colour: [u8; 4], contours: &[Contour]| {
+            writeln!(out, "S {} {} {}", colour[0], colour[1], colour[2]).unwrap();
+            for contour in contours {
+                let mut at = contour.start;
+                write!(out, "C {},{}", at.x, at.y).unwrap();
+                for edge in &contour.edges {
+                    let [control, to] = edge.points();
+                    for step in 1..=8 {
+                        let t = f64::from(step) / 8.0;
+                        let along = |a: i32, c: i32, b: i32| {
+                            (1.0 - t) * (1.0 - t) * f64::from(a) + 2.0 * t * (1.0 - t) * f64::from(c) + t * t * f64::from(b)
+                        };
+                        write!(out, " {:.0},{:.0}", along(at.x, control.x, to.x), along(at.y, control.y, to.y)).unwrap();
+                    }
+                    at = to;
+                }
+                writeln!(out).unwrap();
+            }
+        };
+        for &(number, controls) in ICONS {
+            let Some((behind, colour, front)) = playstation(controls) else {
+                continue;
+            };
+            writeln!(out, "I {number}").unwrap();
+            write(&mut out, colour, &behind);
+            match front {
+                Front::Sign(sign, sign_colour) => write(&mut out, sign_colour, &sign),
+                Front::Text(text) => write(&mut out, BLACK, &label(&[text], &glyphs).unwrap()),
+            }
+        }
+        std::fs::write(std::env::var("VICTORY_PICTURES_OUT").unwrap(), out).unwrap();
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {

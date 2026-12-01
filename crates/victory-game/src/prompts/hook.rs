@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use victory_formats::gfx;
 use victory_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, font::Fonts, key_caps};
+use super::{HookOffsets, Pictures, Refusal, font::Fonts, redraw};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -98,6 +98,19 @@ enum Warning {
 }
 
 static WARNED: AtomicU8 = AtomicU8::new(0);
+/// What the icons are redrawn as ([`install`] sets it): 1 a PlayStation
+/// pad's buttons, else key caps.
+static PLAYSTATION: AtomicU8 = AtomicU8::new(0);
+/// The movie names already logged under `VICTORY_PROMPTS_LIST=1`.
+static LISTED: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// `VICTORY_PROMPTS_LIST=1`: log the icon movie's classes and the name of
+/// every movie the UI runtime asks for, once each (diagnostics).
+fn listing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROMPTS_LIST").is_some_and(|v| v == "1"))
+}
 
 fn warn_once(warning: Warning) {
     let bit = 1 << warning as u8;
@@ -163,7 +176,12 @@ pub enum Refused {
 ///
 /// `image` is the mapped and bound image of the build `offsets` belong to,
 /// and no title thread runs yet.
-pub unsafe fn install(image: &LoadedImage, offsets: HookOffsets) -> Result<(), Refused> {
+pub unsafe fn install(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    pictures: Pictures,
+) -> Result<(), Refused> {
+    PLAYSTATION.store(u8::from(pictures == Pictures::PlayStation), Ordering::Relaxed);
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
@@ -322,9 +340,30 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match key_caps(&original, &glyph) {
+    let pictures = if PLAYSTATION.load(Ordering::Relaxed) == 1 {
+        Pictures::PlayStation
+    } else {
+        Pictures::Keys
+    };
+    let warning = match redraw(&original, pictures, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
+            // `VICTORY_PROMPTS_LIST=1`: every class the icon movie names, to
+            // see what pictures the title ships besides the ones redrawn.
+            if listing() {
+                let names: Vec<String> = gfx::Movie::parse(&original)
+                    .and_then(|movie| movie.classes())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|(sprite, name)| format!("{sprite}:{}", String::from_utf8_lossy(name)))
+                    .collect();
+                tracing::info!(
+                    classes = names.len(),
+                    bytes = original.len(),
+                    names = names.join(" "),
+                    "prompts: the icon movie's classes"
+                );
+            }
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
@@ -334,7 +373,8 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             drop(kept);
             tracing::info!(
                 bytes = redrawn.len(),
-                "prompts: key caps drawn into the icon movie"
+                ?pictures,
+                "prompts: the icon movie's pictures redrawn"
             );
             return Some(redrawn);
         }
@@ -425,6 +465,15 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     // owns for this call.
     let (Location { kind, name }, answer) =
         unsafe { (location.read_unaligned(), out.read_unaligned()) };
+    if listing() {
+        // SAFETY: the name in the caller's record, owned by the caller.
+        if let Some(name) = unsafe { UiText::read(name) } {
+            let mut seen = LISTED.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.len() < 2048 && seen.insert(format!("{kind}:{}", name.as_str())) {
+                tracing::info!(kind, name = name.as_str(), "prompts: a movie is asked for");
+            }
+        }
+    }
     let Ok(request) = Request::try_from(kind) else {
         return;
     };

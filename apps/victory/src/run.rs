@@ -697,14 +697,31 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    // Prompts follow the settings only, nothing is detected: keyboard keys
-    // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
-    // Xbox pictures otherwise. (Keys used to be drawn unless
-    // VICTORY_PROMPTS said otherwise, so players on a pad saw keys.)
-    if execute && keyboard_selected() {
-        show_keys_in_prompts(&image, build);
-    } else if execute {
-        println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
+    if execute {
+        // Prompts follow the settings: keyboard keys when CONTROLS is
+        // KEYBOARD or MOUSE AND KEYBOARD is on, the title's own Xbox pictures
+        // otherwise. (Keys used to be drawn unless VICTORY_PROMPTS said
+        // otherwise, so players on a pad saw keys.) The one thing detected: a
+        // PlayStation pad that is the pad read gets its own buttons.
+        // `VICTORY_PROMPTS` overrules: `keys`, `playstation`, anything else
+        // the title's own.
+        use victory_game::prompts::Pictures;
+        let pictures = match std::env::var("VICTORY_PROMPTS").ok().as_deref() {
+            Some("keys") => Some(Pictures::Keys),
+            Some("playstation" | "dualsense") => Some(Pictures::PlayStation),
+            Some(_) => None,
+            None if keyboard_selected() => Some(Pictures::Keys),
+            None if victory_hle::modules::gameinput::playstation_pad_read() => {
+                Some(Pictures::PlayStation)
+            }
+            None => None,
+        };
+        match pictures {
+            Some(pictures) => show_keys_in_prompts(&image, build, pictures),
+            None => println!(
+                "prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off"
+            ),
+        }
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -870,18 +887,23 @@ mod prompt_choice_tests {
 fn show_keys_in_prompts(
     image: &victory_loader::LoadedImage,
     build: Option<&victory_game::KnownBuild>,
+    pictures: victory_game::prompts::Pictures,
 ) {
+    use victory_game::prompts::Pictures;
     let Some(build) = build else {
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
         return;
     };
-    if !victory_hle::modules::gameinput::uses_stock_key_prompts() {
+    if pictures == Pictures::Keys && !victory_hle::modules::gameinput::uses_stock_key_prompts() {
         println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
         return;
     }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
-    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts, pictures) } {
+        Ok(()) if pictures == Pictures::PlayStation => {
+            println!("prompts        PlayStation buttons: hook placed");
+        }
         Ok(()) => println!("prompts        keyboard keys: hook placed"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }

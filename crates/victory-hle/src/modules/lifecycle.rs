@@ -466,6 +466,19 @@ fn mouse_capture_enabled() -> bool {
     }
 }
 
+/// `VICTORY_PAD_HOLDS_CURSOR=1`: while the game's window is in front the
+/// cursor is kept inside it and hidden, though the mouse is not played with
+/// and its motion is not read. A program that turns a pad's right stick into
+/// mouse motion and its triggers into clicks (Steam's desktop layout does,
+/// for a PlayStation pad in a game Steam did not start) then shows no cursor
+/// over the picture and cannot click another window.
+fn pad_holds_cursor() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_PAD_HOLDS_CURSOR").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
 static MOUSE_DRAGGING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn mouse_dragging() -> bool {
@@ -473,7 +486,8 @@ pub(crate) fn mouse_dragging() -> bool {
 }
 
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if super::gameinput::native_mouse_enabled() || !mouse_capture_enabled() || offscreen() { return; }
+    let held = mouse_capture_enabled() || pad_holds_cursor();
+    if super::gameinput::native_mouse_enabled() || !held || offscreen() { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {

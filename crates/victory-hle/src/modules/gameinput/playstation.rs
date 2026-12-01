@@ -201,12 +201,114 @@ fn crc32(parts: &[&[u8]]) -> u32 {
 /// a write as long as the device's longest output report (`length`, 547 bytes
 /// for these pads over Bluetooth), so the report is padded with zeros to
 /// that after the CRC, which stays at 74.
+#[cfg(test)]
 pub(super) fn rumble_report(
     pad: Sony,
     bluetooth: bool,
     length: usize,
     low: u16,
     high: u16,
+) -> Vec<u8> {
+    output_report(pad, bluetooth, length, low, high, None)
+}
+
+/// What a DualSense trigger does while the title's trigger motor is still.
+/// The travel has ten zones, 0 at rest; forces are 1 to 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rest {
+    /// Nothing: a plain trigger, as an Xbox pad's.
+    Free,
+    /// One force over the lower four fifths of the travel.
+    Even(u8),
+    /// A force that grows along the travel, from the first at zone 1 to the
+    /// second at zone 8: a brake pedal.
+    Slope(u8, u8),
+    /// A stop from zone `from` (2 to 7) that gives way at zone `to` (above
+    /// `from`, 8 at most) under a pull of `strength`: a gun's trigger, or a
+    /// throttle with a second stage.
+    Stop { from: u8, to: u8, strength: u8 },
+}
+
+/// The eleven bytes of one DualSense trigger effect (its mode, then ten
+/// parameters), for a trigger the title wants rumbling at `level` (the Xbox
+/// pads' impulse triggers; 0: still) and, while it is still, what `rest`
+/// says.
+///
+/// The modes and their parameters are the ones Sony's own games send, as
+/// John "Nielk1" Klein's trigger effect generator documents them: 0x26
+/// vibration (ten zones along the travel as a bit each, three bits of
+/// amplitude a zone, then the frequency in Hz at parameter 8), 0x21 feedback
+/// (zones and three bits of force each), 0x25 weapon (the zones where the
+/// stop starts and ends as a bit each, then its strength) and 0x05 off, which
+/// also lets the actuator go back.
+pub(super) fn trigger_effect(level: u16, rest: Rest) -> [u8; 11] {
+    const OFF: u8 = 0x05;
+    const FEEDBACK: u8 = 0x21;
+    const WEAPON: u8 = 0x25;
+    const VIBRATION: u8 = 0x26;
+    // The zones `force` gives a force (1 to 8) to, as their bits and values.
+    let zones = |force: &dyn Fn(u32) -> Option<u8>| {
+        (0..10).fold((0u16, 0u32), |(active, strengths), zone| match force(zone) {
+            Some(strength) => {
+                let value = u32::from(strength.clamp(1, 8) - 1);
+                (active | 1 << zone, strengths | value << (3 * zone))
+            }
+            None => (active, strengths),
+        })
+    };
+    let zoned = |mode: u8, (active, strengths): (u16, u32)| {
+        let mut effect = [0u8; 11];
+        effect[0] = mode;
+        effect[1..3].copy_from_slice(&active.to_le_bytes());
+        effect[3..7].copy_from_slice(&strengths.to_le_bytes());
+        effect
+    };
+    let full = u32::from(u16::MAX);
+    if level > 0 {
+        let level = u32::from(level);
+        let amplitude = 1 + (level * 7 / full) as u8;
+        let mut effect = zoned(VIBRATION, zones(&|_| Some(amplitude)));
+        // A small motor's pitch rises with its speed: 25 to 75 Hz.
+        effect[9] = 25 + (level * 50 / full) as u8;
+        return effect;
+    }
+    match rest {
+        Rest::Even(strength) if strength > 0 => {
+            zoned(FEEDBACK, zones(&|zone| (zone >= 2).then_some(strength)))
+        }
+        Rest::Slope(first, last) if first > 0 && last > 0 => {
+            let (first, last) = (i32::from(first.min(8)), i32::from(last.min(8)));
+            // From zone 1 to zone 8, rounded to the nearest force.
+            let force = |zone: u32| {
+                let along = (zone.min(8) as i32 - 1) * (last - first);
+                (zone >= 1).then(|| (first + (2 * along + 7).div_euclid(14)) as u8)
+            };
+            zoned(FEEDBACK, zones(&force))
+        }
+        Rest::Stop { from, to, strength } if strength > 0 => {
+            let from = from.clamp(2, 7);
+            let to = to.clamp(from + 1, 8);
+            let ends: u16 = 1 << from | 1 << to;
+            let mut effect = [0u8; 11];
+            effect[0] = WEAPON;
+            effect[1..3].copy_from_slice(&ends.to_le_bytes());
+            effect[3] = strength.min(8) - 1;
+            effect
+        }
+        _ => zoned(OFF, (0, 0)),
+    }
+}
+
+/// [`rumble_report`], and with `triggers` (left, right; a DualSense only)
+/// the adaptive triggers' effects too: their flags, and eleven bytes each,
+/// the right trigger's first.
+pub(super) fn output_report(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Option<([u8; 11], [u8; 11])>,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(32) }];
@@ -244,6 +346,14 @@ pub(super) fn rumble_report(
     };
     r[motors] = high;
     r[motors + 1] = low;
+    if let (Sony::DualSense, Some((left, right))) = (pad, triggers)
+        && r.len() >= common + 32
+    {
+        // Right and left trigger effects are given.
+        r[common] |= 0x04 | 0x08;
+        r[common + 10..common + 21].copy_from_slice(&right);
+        r[common + 21..common + 32].copy_from_slice(&left);
+    }
     if bluetooth {
         let crc = crc32(&[&[0xA2], &r[..74]]);
         r[74..].copy_from_slice(&crc.to_le_bytes());
@@ -253,7 +363,7 @@ pub(super) fn rumble_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads, present, rumble, stop_rumble, triggers};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -342,7 +452,8 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, dongle_empty, mac, parse, rumble_report, serial_mac,
+        DONGLE, PadState, Rest, SONY, Sony, dongle_empty, mac, output_report, parse, serial_mac,
+        trigger_effect,
     };
 
     /// How often to look for newly connected pads.
@@ -370,6 +481,61 @@ mod host {
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
+        /// The trigger motors' levels (left, right) the title asked for
+        /// last: a DualSense's adaptive triggers vibrate with them.
+        triggers: (u16, u16),
+        /// The game is ending: the triggers are let go whatever
+        /// `VICTORY_DUALSENSE_TRIGGER_FEEL` says.
+        release: bool,
+    }
+
+    /// What the DualSense's adaptive triggers do while still (left, right):
+    /// `None` with `VICTORY_DUALSENSE_TRIGGERS=0` (left as they are); else
+    /// they vibrate as the title asks its pad's trigger motors to, and
+    ///
+    /// - `VICTORY_DUALSENSE_TRIGGER_PROFILE=1` gives the left one a
+    ///   resistance that grows along its travel (a brake pedal) and the right
+    ///   one a stop half way that gives way to a firmer pull (a gun's
+    ///   trigger, a throttle's second stage);
+    ///   `=<from>,<to>,<strength>,<first>,<last>` sets the stop's zones (2 to
+    ///   7, then up to 8) and strength and the left one's forces (1 to 8);
+    /// - `VICTORY_DUALSENSE_TRIGGER_FEEL=<1..8>` gives both that much
+    ///   resistance (0, the default: none).
+    ///
+    /// The title knows nothing of either: an Xbox pad's triggers have motors
+    /// only, so the profile is the same on foot and at the wheel.
+    fn trigger_feel() -> Option<(Rest, Rest)> {
+        static FEEL: LazyLock<Option<(Rest, Rest)>> = LazyLock::new(|| {
+            if std::env::var_os("VICTORY_DUALSENSE_TRIGGERS").is_some_and(|v| v == "0") {
+                return None;
+            }
+            let profile = std::env::var("VICTORY_DUALSENSE_TRIGGER_PROFILE").ok();
+            if let Some(profile) = profile.as_deref().map(str::trim).filter(|p| !p.is_empty() && *p != "0") {
+                return Some(trigger_profile(profile));
+            }
+            let feel = std::env::var("VICTORY_DUALSENSE_TRIGGER_FEEL").ok().and_then(|v| v.trim().parse::<u8>().ok());
+            let rest = match feel.unwrap_or(0).min(8) {
+                0 => Rest::Free,
+                feel => Rest::Even(feel),
+            };
+            Some((rest, rest))
+        });
+        *FEEL
+    }
+
+    /// `VICTORY_DUALSENSE_TRIGGER_PROFILE`'s triggers (left, right): its
+    /// numbers where it gives them, the usual ones where it does not.
+    pub(super) fn trigger_profile(profile: &str) -> (Rest, Rest) {
+        let given: Vec<u8> = profile.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+        let number = |at: usize, usual: u8| if given.len() == 5 { given[at] } else { usual };
+        (
+            Rest::Slope(number(3, 1).clamp(1, 8), number(4, 5).clamp(1, 8)),
+            Rest::Stop {
+                from: number(0, 4),
+                to: number(1, 6),
+                strength: number(2, 6).clamp(1, 8),
+            },
+        )
     }
 
     /// The open pads, in the order they were found.
@@ -412,14 +578,25 @@ mod host {
         }
     }
 
+    /// Asks pad `id` to run its trigger motors at these levels (left,
+    /// right): a DualSense's adaptive triggers vibrate with them
+    /// ([`trigger_feel`]); a DualShock 4 has none.
+    pub(in super::super) fn triggers(id: u64, left: u16, right: u16) {
+        if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+            pad.triggers = (left, right);
+        }
+    }
+
     /// Asks every open pad to stop its motors (the game is ending: a pad
     /// left rumbling would run on until it is switched off). Their readers
     /// send it with their next report, within a few milliseconds.
     pub(in super::super) fn stop_rumble() -> bool {
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        let any = pads.iter().any(|pad| pad.rumble != (0, 0) || pad.triggers != (0, 0) || trigger_feel().is_some_and(|rest| rest != (Rest::Free, Rest::Free)));
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
+            pad.triggers = (0, 0);
+            pad.release = true;
         }
         any
     }
@@ -601,6 +778,8 @@ mod host {
                         mac,
                         state: None,
                         rumble: (0, 0),
+                        triggers: (0, 0),
+                        release: false,
                     });
                     id
                 })
@@ -650,13 +829,19 @@ mod host {
             dongle,
             bluetooth,
         } = link;
-        // Sets the state, and tells the motor speeds the title wants.
+        // Sets the state, and tells the motor speeds, the trigger levels the
+        // title wants, and whether the triggers are to be let go.
         let set = |state: Option<PadState>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
-                pad.rumble
+                (pad.rumble, pad.triggers, pad.release)
             })
         };
+        // A DualSense's adaptive triggers, unless they are left alone.
+        let feel = if kind == Sony::DualSense { trigger_feel() } else { None };
+        if let Some((left, right)) = feel {
+            tracing::info!(bluetooth, ?left, ?right, "DualSense adaptive triggers: they vibrate with the title's trigger motors (VICTORY_DUALSENSE_TRIGGERS=0: left alone; VICTORY_DUALSENSE_TRIGGER_PROFILE=1: a stop on the right one, a growing resistance on the left; VICTORY_DUALSENSE_TRIGGER_FEEL=1..8: an even resistance)");
+        }
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -666,15 +851,25 @@ mod host {
         };
         // The speeds the pad was sent last (a new connection's motors are
         // still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
+        let still = ((0, 0), (0, 0), false);
+        let (mut sent, mut wanted) = (still, still);
+        // The triggers are set once at the start, with nothing else to send:
+        // a resistance if one is asked for, and free otherwise, which also
+        // lets go of what a program that was ended left on them.
+        let mut first = feel.is_some();
         let mut write_failed = false;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
-            if wanted != sent && reports.output > 0 && !wrote.is_null() {
-                sent = wanted;
-                let report = rumble_report(kind, bluetooth, reports.output, wanted.0, wanted.1);
+            if (wanted != sent || first) && reports.output > 0 && !wrote.is_null() {
+                (sent, first) = (wanted, false);
+                let ((low, high), (left, right), release) = wanted;
+                let effects = feel.map(|rest| {
+                    let (resting_left, resting_right) = if release { (Rest::Free, Rest::Free) } else { rest };
+                    (trigger_effect(left, resting_left), trigger_effect(right, resting_right))
+                });
+                let report = output_report(kind, bluetooth, reports.output, low, high, effects);
                 if !write(handle, wrote, &report) && !write_failed {
                     write_failed = true;
                     tracing::info!(
@@ -799,6 +994,20 @@ mod host {
         // SAFETY: just opened.
         unsafe { CloseHandle(handle) };
         None
+    }
+
+    /// Whether a PlayStation pad this module reads is plugged in, or paired
+    /// and on, now: by the HID devices' paths alone, nothing is opened.
+    pub(in super::super) fn present() -> bool {
+        hid_paths().iter().any(|path| {
+            // `vid_054c&pid_0ce6` (USB) or `vid&0002054c_pid&0ce6` (Bluetooth).
+            let lower = String::from_utf16_lossy(path).to_ascii_lowercase();
+            lower.contains("054c")
+                && [0x05C4_u16, 0x09CC, DONGLE, 0x0CE6, 0x0DF2].iter().any(|product| {
+                    lower.contains(&format!("pid_{product:04x}"))
+                        || lower.contains(&format!("pid&{product:04x}"))
+                })
+        })
     }
 
     /// The device paths of the HID devices present, without terminators
@@ -1136,6 +1345,63 @@ mod tests {
         assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x00, 0x00, 0xFF]);
         let r = rumble_report(Sony::DualShock4, true, 547, 0xFFFF, 0);
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn trigger_effects_are_what_sony_reads() {
+        // Still, no resistance: off.
+        assert_eq!(trigger_effect(0, Rest::Free), [0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // The strongest rumble: every zone at amplitude 8, 75 Hz.
+        assert_eq!(trigger_effect(u16::MAX, Rest::Even(3)), [0x26, 0xFF, 0x03, 0xFF, 0xFF, 0xFF, 0x3F, 0, 0, 75, 0]);
+        // The weakest: amplitude 1 (value 0), 25 Hz.
+        assert_eq!(trigger_effect(1, Rest::Free), [0x26, 0xFF, 0x03, 0, 0, 0, 0, 0, 0, 25, 0]);
+        // Still, with a resistance of 2: zones 2 to 9 at force value 1.
+        let zones: u32 = (2..10).map(|z| 1 << (3 * z)).sum();
+        let mut feel = [0u8; 11];
+        feel[0] = 0x21;
+        feel[1..3].copy_from_slice(&0x03FCu16.to_le_bytes());
+        feel[3..7].copy_from_slice(&zones.to_le_bytes());
+        assert_eq!(trigger_effect(0, Rest::Even(2)), feel);
+        // A stop from zone 4 to zone 6 at strength 6: the weapon mode, the two
+        // zones as bits, the strength less one.
+        assert_eq!(trigger_effect(0, Rest::Stop { from: 4, to: 6, strength: 6 }), [0x25, 0x50, 0, 5, 0, 0, 0, 0, 0, 0, 0]);
+        // Out of range, the stop is brought inside the travel.
+        assert_eq!(trigger_effect(0, Rest::Stop { from: 9, to: 1, strength: 9 }), [0x25, 0x80, 0x01, 7, 0, 0, 0, 0, 0, 0, 0]);
+        // A resistance growing from 1 at zone 1 to 5 at zone 8, and 5 after:
+        // forces 1 2 2 3 3 4 4 5 5 (values one less, three bits a zone).
+        let forces = [0u32, 1, 1, 2, 2, 3, 3, 4, 4];
+        let slope: u32 = forces.iter().enumerate().map(|(i, v)| v << (3 * (i + 1))).sum();
+        let mut pedal = [0u8; 11];
+        pedal[0] = 0x21;
+        pedal[1..3].copy_from_slice(&0x03FEu16.to_le_bytes());
+        pedal[3..7].copy_from_slice(&slope.to_le_bytes());
+        assert_eq!(trigger_effect(0, Rest::Slope(1, 5)), pedal);
+        // The title's rumble comes before either.
+        assert_eq!(trigger_effect(1, Rest::Slope(1, 5))[0], 0x26);
+        // In the report: the flags, the right trigger at 11 and the left at
+        // 22 over USB, both two bytes further in over Bluetooth, under the CRC.
+        let (left, right) = (trigger_effect(u16::MAX, Rest::Free), trigger_effect(0, Rest::Free));
+        let r = output_report(Sony::DualSense, false, 48, 0, 0, Some((left, right)));
+        assert_eq!((r[1], &r[11..22], &r[22..33]), (0x0F, &right[..], &left[..]));
+        let r = output_report(Sony::DualSense, true, 547, 0, 0, Some((left, right)));
+        assert_eq!((r[3], &r[13..24], &r[24..35]), (0x0F, &right[..], &left[..]));
+        assert_eq!(&r[74..78], &crc32(&[&[0xA2], &r[..74]]).to_le_bytes());
+        // A DualShock 4 has no such triggers: its report is the motors' alone.
+        assert_eq!(output_report(Sony::DualShock4, false, 32, 0, 0, Some((left, right))), rumble_report(Sony::DualShock4, false, 32, 0, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trigger_profile_takes_its_numbers_or_the_usual_ones() {
+        use super::host::trigger_profile;
+        let usual = (Rest::Slope(1, 5), Rest::Stop { from: 4, to: 6, strength: 6 });
+        assert_eq!(trigger_profile("1"), usual);
+        // Five numbers or none of them.
+        assert_eq!(trigger_profile("3,5"), usual);
+        assert_eq!(
+            trigger_profile("3, 5, 8, 2, 7"),
+            (Rest::Slope(2, 7), Rest::Stop { from: 3, to: 5, strength: 8 })
+        );
     }
 
     #[test]
