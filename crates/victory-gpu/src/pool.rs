@@ -25,9 +25,50 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// The largest block there is, and the block the crate's tests count in.
 const BLOCK: u64 = 64 << 20;
+
+/// Bytes of a block that is made; pieces of more than half of one are not pooled (with
+/// blocks made ahead, [`ahead`]: of more than one). 64 MiB unless `VICTORY_POOL_BLOCK_MB` says 16 or 32 (after
+/// trustno1-coder/VIctory-NVIDIA #1968), or the card is an 8 GB one run as such
+/// (`crate::shadow::small_card_policy`): 16 MiB there.
+///
+/// A block goes back to the system only when nothing of it is in use. On an 8 GB card with its
+/// textures held to 2.3 GB, blocks of 64 MiB held 3.3 GB: a gigabyte of the card lay free inside
+/// them, of no use to the windows of title memory that were read over the bus for want of room
+/// (RTX 4060, 2026-11-30). A smaller block is empty sooner.
+fn block_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        // (The crate's tests count in blocks of 64 MiB whatever card they run on.)
+        if cfg!(test) {
+            return BLOCK;
+        }
+        let asked = std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let mb = block_mb(asked, small_card());
+        tracing::info!(block_mb = mb, asked = asked.is_some(), "texture pool blocks");
+        mb << 20
+    })
+}
+
+/// The block's MiB for a setting and a card: 16, 32 or 64 as asked; else 16 on a small card, 64.
+fn block_mb(asked: Option<u64>, small_card: bool) -> u64 {
+    match asked {
+        Some(mb @ (16 | 32 | 64)) => mb,
+        _ if small_card => 16,
+        _ => 64,
+    }
+}
+
+#[cfg(windows)]
+fn small_card() -> bool {
+    crate::shadow::small_card_policy()
+}
+
+#[cfg(not(windows))]
+fn small_card() -> bool {
+    false
+}
 const GROWTH_BACKOFF_MS: u64 = 500;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
@@ -92,7 +133,7 @@ fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usi
         (Some([budget, ..]), Some(ripe_ahead)) => {
             // Ripe::now and Pool::rested share SPARES. Keep the ripe target and the
             // staging ceiling; the upload and shared buffer ceilings are lower still.
-            let scaled = (budget / 32 / BLOCK)
+            let scaled = (budget / 32 / block_bytes())
                 .max(ripe_ahead as u64)
                 .max(STAGING_KEPT as u64)
                 .min(SPARE_KEPT as u64);
@@ -343,7 +384,7 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        self.take_sized(len, align, now, ripe, || make().map(|memory| (memory, BLOCK)))
+        self.take_sized(len, align, now, ripe, || make().map(|memory| (memory, block_bytes())))
     }
 
     #[cfg(test)]
@@ -384,7 +425,7 @@ impl<B: Clone> Pool<B> {
     fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<Option<(usize, u64)>> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { block_bytes() } else { block_bytes() / 2 } {
             return None;
         }
         self.rested(now);
@@ -652,7 +693,7 @@ fn take_from<B: Clone + 'static>(
     ripe: impl Fn() -> Ripe,
     mut make: impl FnMut() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
-    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make().map(|memory| (memory, BLOCK))))
+    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make().map(|memory| (memory, block_bytes()))))
 }
 
 fn take_from_with_growth<B: Clone + 'static>(
@@ -738,7 +779,7 @@ pub(crate) fn texture_widest_free() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
-    let textures = (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * BLOCK;
+    let textures = (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * block_bytes();
     let staging = lock(&STAGING).blocks.iter().flatten().map(|block| block.size).sum::<u64>();
     [textures >> 20, staging >> 20]
 }
@@ -811,7 +852,7 @@ fn stats() {
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
          they hold {} MB",
         c.blocks,
-        mb(c.blocks * BLOCK),
+        mb(c.blocks * block_bytes()),
         mb(HELD.load(Ordering::Relaxed)),
         live.iter().map(|l| l[0]).sum::<u64>(),
         mb(c.free),
@@ -872,7 +913,7 @@ impl StagingGrowth {
     ) -> Result<(T, u64), (u64, windows::core::Error)> {
         let minimum = bytes.next_multiple_of(64 << 10);
         let mut size = if now >= self.retry_full_at {
-            BLOCK
+            block_bytes().max(minimum)
         } else if self.preferred >= minimum {
             self.preferred
         } else {
@@ -1258,7 +1299,7 @@ pub(crate) unsafe fn texture(
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_bytes(),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
@@ -1291,7 +1332,7 @@ pub(crate) unsafe fn texture(
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_bytes());
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -1400,7 +1441,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             },
         };
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_bytes(),
             Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::buffer_not_resident(),
@@ -1468,6 +1509,17 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_block_is_as_asked_or_small_on_a_small_card() {
+        assert_eq!(super::block_mb(None, false), 64);
+        assert_eq!(super::block_mb(None, true), 16);
+        assert_eq!(super::block_mb(Some(32), true), 32);
+        assert_eq!(super::block_mb(Some(64), true), 64);
+        // Anything else is not a size the pool takes.
+        assert_eq!(super::block_mb(Some(48), false), 64);
+        assert_eq!(super::block_mb(Some(0), true), 16);
+    }
+
     use super::*;
 
     /// What size of buffer is cut from a block, and the piece it takes.

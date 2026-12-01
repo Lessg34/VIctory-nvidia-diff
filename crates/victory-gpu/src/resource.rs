@@ -2435,15 +2435,54 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
-/// The byte limit on host copies of title textures, if
-/// `VICTORY_TEXTURE_BUDGET_MB` is set.
+/// The byte limit on host copies of title textures: `VICTORY_TEXTURE_BUDGET_MB` if set (0: none);
+/// unset, on an 8 GB card ([`crate::shadow::small_card_policy`]) [`small_card_texture_share`] of
+/// its budget, and none on other cards.
+///
+/// On such a card everything does not fit: the textures picked by index fill it to their line
+/// within seconds of a world, and the windows of title memory (vertices, indices, the meshlets'
+/// data) then stay in the PC's memory for the whole session and are read over the bus. No room
+/// kept by the line helps there, since what lies free inside texture blocks counts as room for
+/// textures and is no room for a buffer; only fewer texture bytes leave real room. Measured on an
+/// RTX 4060 (budget 6.9 GB, city at night, Series S, 2026-11-30): textures held to 2,600 MB with
+/// 1 to 1.4 GB of windows on the card, 17.5 frames a second against 16.1 with neither; held to
+/// 2,000 MB the same speed and a billboard left as its stand-in.
 #[cfg(windows)]
 fn texture_budget_limit() -> Option<u64> {
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+        if let Ok(mb) = std::env::var("VICTORY_TEXTURE_BUDGET_MB") {
+            return mb.trim().parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20);
+        }
+        if !crate::shadow::small_card_policy() {
+            return None;
+        }
+        let [budget, ..] = crate::host::host().and_then(|h| h.video_memory())?;
+        let limit = small_card_texture_share(budget);
+        tracing::info!(
+            budget_mb = budget >> 20,
+            texture_limit_mb = limit >> 20,
+            "an 8 GB card: host copies of title textures are held to this many bytes and windows of title memory get room in the card's memory (VICTORY_SMALL_CARD=0: neither; VICTORY_TEXTURE_BUDGET_MB, VICTORY_CARD_WINDOWS_MB: other numbers)"
+        );
+        Some(limit)
     })
+}
+
+/// [`texture_budget_limit`] when the player set it (`VICTORY_TEXTURE_BUDGET_MB`), and `None` when
+/// it is an 8 GB card's own.
+#[cfg(windows)]
+fn asked_texture_budget() -> Option<u64> {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ASKED.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some()) { texture_budget_limit() } else { None }
+}
+
+/// The texture bytes an 8 GB card of that budget is held to: a third of it (2,400 MB of 7.2 GB).
+/// At three eighths (2,700 MB) the texture blocks came to 3,400 MB after ten minutes in the city,
+/// 700 MB of them free space between textures, and the card stood 250 MB over its budget with
+/// 7.9 of its 8.2 GB taken in all (2026-11-30); at 2,000 MB a billboard kept its stand-in.
+#[cfg(any(windows, test))]
+fn small_card_texture_share(budget: u64) -> u64 {
+    budget / 3
 }
 
 /// Byte size of title texture object `this`'s console layout, for upload
@@ -2628,7 +2667,9 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // had refused, so a card with room took textures past it. An explicit
     // budget is a hard limit: no first upload may take the host copies past
     // it, whatever the card still has free.
-    if let Some(limit) = texture_budget_limit() {
+    // (An 8 GB card's own limit, [`small_card_texture_share`], is a line for the copies the title
+    // fills, as it was measured, and is not this hard limit on every host texture.)
+    if let Some(limit) = asked_texture_budget() {
         // Every host texture, not only the copies the title fills: the memory
         // line's `host textures` bytes are what the card and the PC pay for.
         let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
@@ -2959,7 +3000,7 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
 pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
-    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
+    if texture_budget_limit().is_some() {
         return None;
     }
     let [budget, used, ..] = memory?;

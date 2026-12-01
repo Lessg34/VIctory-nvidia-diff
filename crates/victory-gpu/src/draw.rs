@@ -6460,6 +6460,63 @@ impl State {
         out
     }
 
+    /// Diagnostics (`VICTORY_DISPATCH_SHOW=<hash>`): every four seconds, for up to three dispatches
+    /// of the pipeline whose name holds that hash: the group counts as the CPU has them, and each
+    /// view its programs read from their tables, with where the host copy of a buffer view lies
+    /// (in the card's memory or in the PC's) and how long that copy is.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn show_dispatch(&self, name: &str, groups: Option<[u32; 3]>) {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::Instant;
+        static WANTED: OnceLock<Option<String>> = OnceLock::new();
+        let Some(wanted) = WANTED.get_or_init(|| std::env::var("VICTORY_DISPATCH_SHOW").ok().filter(|v| !v.is_empty())) else {
+            return;
+        };
+        if !name.contains(wanted.as_str()) {
+            return;
+        }
+        static LAST: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            match last.as_mut() {
+                Some((at, shown)) if at.elapsed().as_secs() < 4 => {
+                    if *shown >= 3 {
+                        return;
+                    }
+                    *shown += 1;
+                }
+                _ => *last = Some((Instant::now(), 1)),
+            }
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let mut lines = Vec::new();
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in &t.used {
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
+                let place = view
+                    .as_ref()
+                    .and_then(crate::descriptor::host::buffer_range)
+                    .map(|(address, len)| match crate::shadow::peek(address, len.max(1)) {
+                        Some(copy) => format!(
+                            " -> host copy of {} KiB {}",
+                            copy.span().1 >> 10,
+                            if copy.carded() { "in the card's memory" } else { "in the PC's memory" }
+                        ),
+                        None => " -> no host copy found".to_owned(),
+                    })
+                    .unwrap_or_default();
+                lines.push(format!("{:?} s{}+{}: {}{place}", u.kind, u.slot, u.table_offset_dwords, describe(view.as_ref())));
+            }
+        }
+        tracing::info!("dispatch shown (VICTORY_DISPATCH_SHOW) {name} groups {groups:?}: {}", lines.join(" || "));
+    }
+
     fn record_framegen_camera(&self, list: &HostList) {
         if !crate::streamline::fsr::ml_active() {
             return;
@@ -7191,6 +7248,10 @@ impl State {
                     let bound = self.bind(list, p, true);
                     if bound {
                         note_defrag(p, None);
+                        #[cfg(feature = "diagnostics")]
+                        asked_groups(&p.name, args.words3(arguments));
+                        #[cfg(feature = "diagnostics")]
+                        self.show_dispatch(&p.name, args.words3(arguments));
                     }
                     bound
                 }
@@ -9961,5 +10022,48 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+}
+
+/// Diagnostics (`VICTORY_DISPATCH_GROUPS=1`): what the title's indirect dispatches ask for, by
+/// pipeline, logged every five seconds: how many, the groups they asked for in all, and the most
+/// one asked for with its three counts. The counts are the CPU's side of the arguments' copy, so a
+/// shader's write shows once it has landed (a frame late); `None` where they are not in a copy.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn asked_groups(name: &str, groups: Option<[u32; 3]>) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_GROUPS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    type Seen = HashMap<String, (u64, u64, u64, [u32; 3], u64)>;
+    static SEEN: Mutex<Option<(Instant, Seen)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, map) = seen.get_or_insert_with(|| (Instant::now(), HashMap::new()));
+    let e = map.entry(name.to_owned()).or_insert((0, 0, 0, [0; 3], 0));
+    e.0 += 1;
+    match groups {
+        Some(g) => {
+            let all = u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]);
+            e.1 = e.1.saturating_add(all);
+            if all >= e.2 {
+                e.2 = all;
+                e.3 = g;
+            }
+        }
+        None => e.4 += 1,
+    }
+    if since.elapsed().as_secs() >= 5 {
+        let mut table: Vec<_> = map.drain().collect();
+        table.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+        for (name, (n, all, most, g, unknown)) in table.into_iter().take(10) {
+            tracing::info!(
+                "indirect dispatches in 5 s (VICTORY_DISPATCH_GROUPS): {n} of {name}, {all} groups asked in all, the most {most} ({} x {} x {}), {unknown} not read",
+                g[0], g[1], g[2]
+            );
+        }
+        *since = Instant::now();
     }
 }

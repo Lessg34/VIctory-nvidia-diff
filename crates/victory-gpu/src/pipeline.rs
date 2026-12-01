@@ -109,6 +109,37 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Diagnostics (`VICTORY_SHADER_NAMES=1`): each program's names as its container carries them are
+/// logged when it is first seen, so that a hash in the card's time tables can be told by name.
+#[cfg(feature = "diagnostics")]
+fn names_logged() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_NAMES").is_some_and(|v| v == "1"))
+}
+
+/// The names a container carries: runs of eight or more letters, digits, `_` and `:` that look
+/// like a program's (a stage prefix such as `CS_`, or a file and a program joined by `:`); the
+/// first four different ones.
+#[cfg(any(feature = "diagnostics", test))]
+fn names_in(container: &[u8]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b':';
+    for run in container.split(|&b| !part(b)).filter(|run| run.len() >= 8) {
+        let staged = run.len() > 3 && run[1] == b'S' && run[2] == b'_' && run[0].is_ascii_uppercase();
+        if !staged && !run.contains(&b':') {
+            continue;
+        }
+        let name = String::from_utf8_lossy(run).into_owned();
+        if !found.contains(&name) {
+            found.push(name);
+            if found.len() == 4 {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -119,6 +150,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if names_logged() {
+                tracing::info!(stage, hash = &full.to_hex()[..16], names = ?names_in(bytes), "shader names in the container");
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),

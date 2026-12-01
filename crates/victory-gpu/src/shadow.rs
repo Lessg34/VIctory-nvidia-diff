@@ -757,8 +757,42 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
         Some(mb) if mb >= 20 * 1024 => 5120,
         Some(mb) if mb > 12 * 1024 => 2560,
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        // An 8 GB card: the system gives it 6.7 to 7.2 GiB, so the line above never took one, and
+        // all its windows (874, 5.3 GB on an RTX 4060) were read over the bus. With 1 GiB of them
+        // on the card and the textures held down ([`small_card_policy`]), the title's lists took
+        // 42.6 ms of the card a frame instead of 51-52 (2026-11-30, city at night, Series S).
+        Some(mb) if mb >= SMALL_CARD_FROM_MB => 1024,
         _ => 0,
     }
+}
+
+/// The least budget, in MiB, of a card whose windows get room by [`default_window_card_mb`]'s
+/// last line: 6.5 GiB, under what the system gives an 8 GB card and over a 6 GB card's.
+const SMALL_CARD_FROM_MB: u64 = 6656;
+
+/// Whether this is an 8 GB card that is run as one (`VICTORY_SMALL_CARD=1`, or `=0` for never;
+/// unset: a card whose budget is from 6.5 to 8 GiB).
+///
+/// Windows are made all through play, as the player moves, and each takes card room only while
+/// the card's use is under the windows' line. The textures picked by index fill the card up to
+/// their own line within the first seconds of a world, so from then on every new window stayed
+/// in the PC's memory, and below an 8 GiB budget windows had no room at all
+/// ([`default_window_card_mb`]). With this the textures are held to a share of the budget
+/// (`resource::texture_budget_limit`), windows have 1 GiB of the card, and a window is turned
+/// away only by the texture queue's own line (`resource::card_copy_fits`), not by four fifths of
+/// the budget.
+pub(crate) fn small_card_policy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_SMALL_CARD").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => small_card(crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget)),
+    })
+}
+
+/// Whether a budget of that many bytes is an 8 GB card's ([`small_card_policy`]'s default).
+fn small_card(local_vram_budget: Option<u64>) -> bool {
+    local_vram_budget.is_some_and(|b| (SMALL_CARD_FROM_MB..8 * 1024).contains(&(b >> 20)))
 }
 
 /// The share of the card's budget, in percent, that [`window_line`] starts
@@ -1016,14 +1050,16 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     // Windows stay under their line ([`window_line`]: a share of the budget by the card's
     // size, less the room kept) and never pass the texture line either.
     let memory = host.video_memory();
+    // (On an 8 GB card run as one, only the texture queue's line turns a window away.)
     if let Some([budget, used, ..]) = memory
-        && (used + size
-            > window_line(
-                budget,
-                window_card_percent(budget),
-                card_room_kept() + crate::resource::targets_room_kept(memory),
-                crate::resource::room_line(budget),
-            )
+        && (!small_card_policy()
+            && used + size
+                > window_line(
+                    budget,
+                    window_card_percent(budget),
+                    card_room_kept() + crate::resource::targets_room_kept(memory),
+                    crate::resource::room_line(budget),
+                )
             || !crate::resource::card_copy_fits(budget, used, size))
     {
         WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
@@ -5843,6 +5879,19 @@ impl Shadow {
         address.checked_sub(self.start).filter(|&at| at < self.len)
     }
 
+    /// Diagnostics (`VICTORY_DISPATCH_GROUPS`): three 32-bit words of the copy's CPU side at a
+    /// title address, if they lie in it: an indirect dispatch's group counts as the CPU last had
+    /// them (what a shader wrote since is there once it has landed).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn words3(&self, address: u64) -> Option<[u32; 3]> {
+        let at = self.offset_in(address)?;
+        if self.data.is_null() || at + 12 > self.len || self.place.is_some() {
+            return None;
+        }
+        // SAFETY: twelve bytes inside the copy's mapped CPU side.
+        Some(unsafe { self.data.add(at as usize).cast::<[u32; 3]>().read_unaligned() })
+    }
+
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
         (self.start + self.len).saturating_sub(address)
@@ -10656,6 +10705,12 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        // An 8 GB card's budget (6.7 to 7.2 GiB): 1 GiB, with its room kept free of textures.
+        assert_eq!(super::default_window_card_mb(Some(6655 << 20)), 0);
+        assert_eq!(super::default_window_card_mb(Some(6900 << 20)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(7188 << 20)), 1024);
+        assert!(!super::small_card(None) && !super::small_card(Some(6 * GIB)) && !super::small_card(Some(8 * GIB)));
+        assert!(super::small_card(Some(6900 << 20)) && super::small_card(Some(7188 << 20)));
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(12 * GIB)), 1024);
