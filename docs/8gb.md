@@ -11,7 +11,9 @@ Everything else is that project's work and its README applies unchanged.
 
 GeForce RTX 4060 8 GB, Core i9-12900K, 32 GB, Windows 11, driver 621.40. The same save and the
 same recorded pad route every run: the city at night, on foot. Series S profile, the scene at
-1080p shown at 1440p, DLSS Quality, no frame generation unless said.
+at 1280x720 brought to 1920x1080 by DLSS Quality (that profile's own size, whatever `--res` says;
+the window shows it on a 1440p screen), no frame generation unless said. Until 2026-12-01 this page
+called that "1080p shown at 1440p", which it is not.
 
 | Run | Rendered frames a second | The card's memory |
 | --- | --- | --- |
@@ -29,7 +31,7 @@ a run, runs of one night:
 
 | Run | Before | After |
 | --- | --- | --- |
-| Series S profile, 1080p shown at 1440p, DLSS Quality | 16.7 and 17.7 | 18.2 to 18.4 (four runs) |
+| Series S profile, 720p to 1080p by DLSS Quality | 16.7 and 17.7 | 18.2 to 18.4 (four runs) |
 | Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing on (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.6, 9.6 and 9.8 |
 
 By the Lab's rule the card is still 200 to 550 MB over its budget of 6.9 GB (render targets alone

@@ -1,5 +1,5 @@
 # Starts the title with the settings measured on an 8 GB card (RTX 4060, 2026-11-30): Series S profile,
-# the scene at 1080p shown at 1440p, DLSS Quality. On a card whose budget is 6.5 to 8 GiB the layer itself
+# the scene at 720p brought to 1080p by DLSS Quality (that profile's own size). On a card whose budget is 6.5 to 8 GiB the layer itself
 # shares the card's memory out (host copies of textures held to a third of the budget, 1 GiB of windows
 # of title memory in the card's memory, textures outside pool blocks, the title's buffers on the card
 # before textures): crates\victory-gpu\src\shadow.rs `small_card_policy`. The switches below are the rest
