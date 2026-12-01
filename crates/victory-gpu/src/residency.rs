@@ -178,6 +178,7 @@ fn volume_space(root: &str) -> Option<(u64, u64)> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -211,6 +212,7 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -258,6 +260,22 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     has_upload_reserve(sample_commit(now), bake)
 }
 
+/// The physical memory a new staging buffer for texture work ahead of need
+/// leaves free, at least (`VICTORY_STAGING_RAM_RESERVE_MB`; unset: none).
+/// Windows commits such a buffer from the page file as readily as from RAM, so
+/// on a 16 GB PC the title and its copies page each other out (from
+/// fauxn9/Project-Echidna 0759650: a median 351 MB free and 1,100 pages read a
+/// second on an RTX 2060 PC without it).
+fn physical_reserve() -> u64 {
+    static RESERVE: OnceLock<u64> = OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_RAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.saturating_mul(MIB))
+    })
+}
+
 /// Whether the staging allocator may commit a brand-new OS upload buffer
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
@@ -266,7 +284,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve(sample_commit(now), bake) && AVAILABLE_PHYSICAL.load(Ordering::Relaxed) >= physical_reserve()
 }
 
 pub(crate) fn limited_host_ram() -> bool {
