@@ -59,6 +59,36 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's own memory, for what it is told it uses under
+/// `VICTORY_XMEM_USED=title`: the 64 KiB physical pages it holds now, and the
+/// bytes it committed through [`XMemVirtualAlloc`] since the start (frees are
+/// not taken off: an upper bound, which over a long run can reach the
+/// process's whole use, the cap).
+static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
+static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// What the title is told it uses (`VICTORY_XMEM_USED`): unset or `process`,
+/// as before, all our process has committed, the layer's own memory and its
+/// copies of the title's included (21 to 22 GB against a limit of 7,776 MB in
+/// the dock runs of 2026-11-30: the title is told it is far over its limit);
+/// `title`, its own physical pages and committed virtual memory
+/// ([`TITLE_PAGES`], [`TITLE_COMMITTED`]), never more than the process's.
+///
+/// Port of crbns/victory-tapin's switch of the same name (GPL-3.0), where one
+/// pair of city runs on an RTX 3070 8 GB had the card's use at a median of
+/// 7,452 MB with 155 of 272 world seconds over its budget without it and
+/// 6,629 MB with none of 292 over with it. Off here until it is measured: it
+/// changes what the title decides to stream.
+fn used_is_title() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim() == "title"));
+    *ON
+}
+
+/// The title's own use as [`used_is_title`] counts it, at most `process`.
+fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
+    pages.saturating_mul(PAGE).saturating_add(committed).min(process)
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -601,6 +631,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
         tracing::info!(at = format_args!("{:#x}", at as usize), size, "renderer port 1: a 32-bit graphics reservation of the title (its pages are arranged in address order when mapped)");
+    }
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -1503,6 +1536,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
     1
 }
 
@@ -1531,6 +1565,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
             tracing::info!(section, pages, "xmem physical pages freed");
         }
     }
+    let _ = TITLE_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(gone.len())));
     drop(gone);
     1
 }
@@ -3868,9 +3903,9 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's memory limit (its budget less what it handed the system)
-/// and our process's commit as what it uses.
-fn title_memory() -> (usize, usize) {
+/// The title's memory limit (its budget less what it handed the system),
+/// our process's commit, and the title's own use ([`title_own_use`]).
+fn title_memory_parts() -> (usize, usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
@@ -3879,7 +3914,17 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    let process = counters.PagefileUsage;
+    let own = title_own_use(TITLE_PAGES.load(Ordering::Relaxed), TITLE_COMMITTED.load(Ordering::Relaxed), process);
+    (limit, process, own)
+}
+
+/// The title's memory limit and what it is told it uses: our process's
+/// commit, or its own memory with `VICTORY_XMEM_USED=title`
+/// ([`used_is_title`]).
+fn title_memory() -> (usize, usize) {
+    let (limit, process, own) = title_memory_parts();
+    (limit, if used_is_title() { own } else { process })
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -3932,7 +3977,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let (title_limit, title_used) = title_memory();
+    let (title_limit, process, own) = title_memory_parts();
+    let title_used = if used_is_title() { own } else { process };
     let stats = WorkingSet {
         title_limit,
         title_used,
@@ -3947,14 +3993,26 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // shortcut: the figure is not yet the title's own memory alone (its
     // heaps and the pages it mapped); count those if this line shows the
     // title asking.
+    // (Local: also once in ten seconds, with both counts beside what was
+    // told, so a run shows how often the title asks and what each
+    // setting of `VICTORY_XMEM_USED` would have answered.)
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+    static SAID_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    let now = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    if asked.is_multiple_of(1024) || now >= SAID_AT.load(Ordering::Relaxed) + 10 {
+        SAID_AT.store(now, Ordering::Relaxed);
         tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            process_mb = process >> 20,
+            title_own_mb = own >> 20,
+            title_pages_mb = TITLE_PAGES.load(Ordering::Relaxed).saturating_mul(PAGE) >> 20,
+            committed_since_start_mb = TITLE_COMMITTED.load(Ordering::Relaxed) >> 20,
+            reported = if used_is_title() { "title (VICTORY_XMEM_USED=title)" } else { "process" },
             "the title asks how much memory it uses"
         );
     }
