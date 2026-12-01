@@ -30,7 +30,7 @@ a run, runs of one night:
 | Run | Before | After |
 | --- | --- | --- |
 | Series S profile, 1080p shown at 1440p, DLSS Quality | 16.7 and 17.7 | 18.2 to 18.4 (four runs) |
-| Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing on (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.6 and 9.6 |
+| Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing on (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.6, 9.6 and 9.8 |
 
 By the Lab's rule the card is still 200 to 550 MB over its budget of 6.9 GB (render targets alone
 take 2.7 GB of it), so 8 GB do not hold that profile; the frame is no longer 130 to 170 ms of card
@@ -131,4 +131,8 @@ on demand, borderless full screen, headroom under the budget, direct alias copie
 (`VICTORY_CARD_BUFFERS_MB=800`: 5.9 where 9 were). `VICTORY_CARD_STEPS_LEARN=1` with
 `VICTORY_LATE_FILLS=1` cost a fifth of the frames (14.1 against 17.7). `VICTORY_SUBMIT_SPLIT=1`
 with `VICTORY_SWEEP_AHEAD=1` gave 18.6 against 18.2 on average over five pairs of runs, 3 ms less
-preparing a frame, with more flicker counted in some of them: left off.
+preparing a frame, with more flicker counted in some of them: left off. A build for processors
+with AVX2 (`-C target-cpu=x86-64-v3`) gave 17.4 and 17.6 against 17.9 and 18.7. Windows of title
+memory let onto the card whatever its use, as the buffers' copies are, cost a third of the frames
+by the Lab's rule (6.0, and 4.9 with 2 GiB of them, against 9.6 to 9.8): the card is over its
+budget there and they push out what every frame writes.
