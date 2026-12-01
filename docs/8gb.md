@@ -20,9 +20,20 @@ same recorded pad route every run: the city at night, on foot. Series S profile,
 | This fork with DLSS frame generation 2x | 16.5 rendered, 33 shown | 6.4 of 7.0 GB |
 | This fork, Series X profile | 8.6 | over the budget |
 
-These are not numbers by PortWatch Lab's rule (1440p shown at 4K); nobody has measured this fork
-that way yet. The unchanged upstream release was not measured on this PC on the same day, so the
-table says what the fork does, not how much of it is the fork's own.
+The unchanged upstream release was not measured on this PC on the same day, so that table says
+what the fork does, not how much of it is the fork's own.
+
+Since 2026-12-01 textures are no longer cut from pool blocks on an 8 GB card (see below). The
+same route, five minutes a run, runs of one night:
+
+| Run | Before | After |
+| --- | --- | --- |
+| Series S profile, 1080p shown at 1440p, DLSS Quality | 16.7 and 17.7 | 18.3 |
+| Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing on (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.4 (9.0 and 9.2 in two more runs) |
+
+By the Lab's rule the card is still 250 to 550 MB over its budget of 6.9 GB (render targets alone
+take 2.7 GB of it), so 8 GB do not hold that profile; the frame is no longer 130 to 170 ms of card
+time, though, but about 50.
 
 ## The changes
 
@@ -42,6 +53,15 @@ Cards with more memory are not touched.
 `VICTORY_POOL_BLOCK_MB` = 16, 32 or 64; 64 on every other card). A block goes back to the system
 only when nothing of it is in use; with 64 MiB blocks about 230 MB more of the card lay free
 inside them (3264 MB of blocks for 2405 MB of textures against 3136 MB for 2506 MB).
+
+**Textures outside pool blocks on such a card** (`crates/victory-gpu/src/pool.rs` `small_only`,
+`VICTORY_TEXTURE_POOL` = `small`, `1` for all in blocks as on other cards, `0` for none). On a
+full card the sweep lets go of textures all the time, and what is left lies thin over all the
+blocks: 1,374 MB of textures in 2,512 MB of blocks, 69 of 157 blocks under a quarter full, a
+gigabyte of the card free inside them while the system moved render targets and buffers to the
+PC's memory. Each texture is an allocation of its own now and gives its memory back when it
+goes; only textures placed at multiples of 4 KiB stay in blocks (the launcher places none so).
+The launcher no longer sets `VICTORY_TEXTURE_POOL=1`, which would turn this off.
 
 **A crash while loading** (`crates/victory-loader/src/console_insn.rs`): `0xc000001d` at a
 console-only instruction, about once in 25 starts. Such an instruction is replaced at its first
@@ -65,7 +85,7 @@ window and hidden while a pad is played with.
 ```
 
 `-FrameGen` adds DLSS frame generation, `-Preload` makes every shader first (about six minutes
-after an update), `-SeriesX` is the full profile, which does not fit 8 GB. Upstream's own
+after an update), `-SeriesX` is the full profile, which does not fit 8 GB (about 9 frames a second at a 4K output). Upstream's own
 launchers work as before.
 
 ## Join in

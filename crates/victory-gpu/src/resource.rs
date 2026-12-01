@@ -2458,7 +2458,15 @@ fn texture_budget_limit() -> Option<u64> {
             return None;
         }
         let [budget, ..] = crate::host::host().and_then(|h| h.video_memory())?;
-        let limit = small_card_texture_share(budget);
+        // `VICTORY_SMALL_CARD_TEXTURE_MB`: another number for this card's own line (the line for
+        // filled copies only, unlike `VICTORY_TEXTURE_BUDGET_MB`, which every host texture counts
+        // against): for finding what a profile needs, e.g. Series X at a 4K output, where render
+        // targets alone hold 2.7 GB of an 8 GB card.
+        let limit = std::env::var("VICTORY_SMALL_CARD_TEXTURE_MB")
+            .ok()
+            .and_then(|mb| mb.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map_or_else(|| small_card_texture_share(budget), |mb| mb << 20);
         tracing::info!(
             budget_mb = budget >> 20,
             texture_limit_mb = limit >> 20,

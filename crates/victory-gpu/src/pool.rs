@@ -8,7 +8,8 @@
 //! pick by index (`draw.rs` `heap_textures`) got through 350-500 of the
 //! 24,000 queued when the world loads in each of its 250 ms turns, some
 //! forty seconds of a world without its textures.
-//! `VICTORY_TEXTURE_POOL=0` makes every one an allocation of its own again.
+//! `VICTORY_TEXTURE_POOL=0` makes every one an allocation of its own again; on an 8 GB card
+//! only the small ones are cut from blocks unless it is 1 ([`small_only`]).
 //!
 //! A piece given back is used again only two seconds later (nothing the card
 //! was told before that is still running: Windows resets a card that takes
@@ -203,6 +204,50 @@ fn now() -> u64 {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Whether only the textures placed at multiples of 4 KiB are cut from blocks ([`small_apart`]'s
+/// pool), every other texture being an allocation of its own (`VICTORY_TEXTURE_POOL=small`; the
+/// default on an 8 GB card run as such, `crate::shadow::small_card_policy`; `=1`: every texture
+/// that fits a block, as on other cards).
+///
+/// A block goes back to the system only when nothing of it is in use, and on such a card the
+/// sweep lets go of textures all the time: what is left of them lies thin over all the blocks.
+/// RTX 4060 (budget 6.9 GB), Series X profile at a 4K output, 2026-12-01: 1,374 MB of textures in
+/// 157 blocks of 16 MiB (2,512 MB), 69 of them under a quarter full, the card 1 GB over its budget
+/// with 1,417 MB of it free inside blocks: 4.5 to 5.4 frames a second in four runs, the title's
+/// lists 131 to 173 ms of the card a frame. With this, 9.4 frames a second (9.2 with
+/// `VICTORY_RESIDENCY_PRIORITY=1` as well) and 51 to 53 ms, the card 250 to 550 MB over; with no
+/// texture in a block (`=0`) 8.5 and 9.0. The Series S
+/// profile at 1440p, the same night: 18.3 against 16.7 and 17.7, the card 5.9 of 6.8 GB.
+/// The small ones stay in blocks: alone each takes 64 KiB of the card, and a block of them is all
+/// of one size, so a hole there is filled by the next. (`victory play` sets
+/// `VICTORY_POOL_SMALL=0`, with which no texture is placed at 4 KiB: no texture is cut from a
+/// block then, and that is what those runs measured.)
+fn small_only() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| {
+        // (The crate's tests count the pieces of every size, whatever card they run on.)
+        if cfg!(test) {
+            return false;
+        }
+        let only = small_only_for(std::env::var("VICTORY_TEXTURE_POOL").ok().as_deref(), small_card());
+        if only {
+            tracing::info!(
+                "texture pool: only textures placed at multiples of 4 KiB are cut from blocks; every other is an allocation of its own (VICTORY_TEXTURE_POOL=1: all in blocks, =0: none)"
+            );
+        }
+        only
+    })
+}
+
+/// [`small_only`] for a setting and a card.
+fn small_only_for(asked: Option<&str>, small_card: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("small") => true,
+        Some(_) => false,
+        None => small_card,
+    }
 }
 
 const DEFAULT_RIPE_BLOCKS: usize = 12;
@@ -1295,7 +1340,10 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
+    let (pool, small_pool) = pool_for(info.Alignment.max(1), small_apart());
+    if !small_pool && small_only() {
+        return None;
+    }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {
@@ -1509,6 +1557,16 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_small_textures_are_pooled_on_a_small_card_unless_told() {
+        assert!(super::small_only_for(None, true));
+        assert!(!super::small_only_for(None, false));
+        assert!(super::small_only_for(Some("small"), false));
+        assert!(super::small_only_for(Some(" small "), false));
+        assert!(!super::small_only_for(Some("1"), true));
+        assert!(!super::small_only_for(Some("0"), true));
+    }
+
     #[test]
     fn the_block_is_as_asked_or_small_on_a_small_card() {
         assert_eq!(super::block_mb(None, false), 64);

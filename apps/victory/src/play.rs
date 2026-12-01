@@ -83,7 +83,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
-    ("VICTORY_TEXTURE_POOL", "1"),
+    // (`VICTORY_TEXTURE_POOL` is left unset: the pool is on without it, and an 8 GB card run as
+    // such then keeps only its small textures in blocks, `pool::small_only`: 9.4 frames a second
+    // against 4.5 to 5.4 at a 4K output on an RTX 4060. Set to 1 here, it turned that off.)
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
