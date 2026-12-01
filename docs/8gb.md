@@ -32,7 +32,7 @@ a run, runs of one night:
 | Run | Before | After |
 | --- | --- | --- |
 | Series S profile, 720p to 1080p by DLSS Quality | 16.7 and 17.7 | 18.2 to 18.4 (four runs) |
-| Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing on (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.6, 9.6 and 9.8 |
+| Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing off as the launcher has it (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.6, 9.6 and 9.8 |
 
 By the Lab's rule the card is still 200 to 550 MB over its budget of 6.9 GB (render targets alone
 take 2.7 GB of it), so 8 GB do not hold that profile; the frame is no longer 130 to 170 ms of card
