@@ -23,17 +23,18 @@ same recorded pad route every run: the city at night, on foot. Series S profile,
 The unchanged upstream release was not measured on this PC on the same day, so that table says
 what the fork does, not how much of it is the fork's own.
 
-Since 2026-12-01 textures are no longer cut from pool blocks on an 8 GB card (see below). The
-same route, five minutes a run, runs of one night:
+Since 2026-12-01 textures are no longer cut from pool blocks on an 8 GB card and the title's
+buffers get their place on the card before textures do (both below). The same route, five minutes
+a run, runs of one night:
 
 | Run | Before | After |
 | --- | --- | --- |
-| Series S profile, 1080p shown at 1440p, DLSS Quality | 16.7 and 17.7 | 18.3 |
-| Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing on (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.4 (9.0 and 9.2 in two more runs) |
+| Series S profile, 1080p shown at 1440p, DLSS Quality | 16.7 and 17.7 | 18.2 to 18.4 (four runs) |
+| Series X profile, 1440p shown at 4K, DLSS Quality, ray tracing on (PortWatch Lab's rule) | 4.5 to 5.4 (four runs) | 9.6 and 9.6 |
 
-By the Lab's rule the card is still 250 to 550 MB over its budget of 6.9 GB (render targets alone
+By the Lab's rule the card is still 200 to 550 MB over its budget of 6.9 GB (render targets alone
 take 2.7 GB of it), so 8 GB do not hold that profile; the frame is no longer 130 to 170 ms of card
-time, though, but about 50.
+time, though, but about 50. `.\scripts\play-8gb.ps1 -Lab` starts the title that way.
 
 ## The changes
 
@@ -63,6 +64,17 @@ PC's memory. Each texture is an allocation of its own now and gives its memory b
 goes; only textures placed at multiples of 4 KiB stay in blocks (the launcher places none so).
 The launcher no longer sets `VICTORY_TEXTURE_POOL=1`, which would turn this off.
 
+**The title's buffers before textures on such a card** (`crates/victory-gpu/src/shadow.rs`
+`card_buffers_first`, `VICTORY_CARD_BUFFERS_FIRST` = `0` for the old rule, `1` for any card). A
+copy of a title buffer went to the card only while the card's use was under 97 % of its budget,
+and one turned down stays in the PC's memory for as long as the title keeps the buffer: every
+shader that reads it then reads over the bus. At a 4K output the world's first frame takes the
+card to that line while the title is still making its buffers. In one run of seven 320 buffers
+(446 MB) were turned down there: 5.7 frames a second with the card under its budget, where the
+other runs gave 9 and more with it over. Now only the copies' own cap (18 % of the budget) bounds
+them; what goes over the budget is textures, which the sweep lets go of. Four runs of four at 9.6
+to 10.4 since.
+
 **A crash while loading** (`crates/victory-loader/src/console_insn.rs`): `0xc000001d` at a
 console-only instruction, about once in 25 starts. Such an instruction is replaced at its first
 fault; a second thread that had faulted on the old bytes reached the handler after the
@@ -85,8 +97,9 @@ window and hidden while a pad is played with.
 ```
 
 `-FrameGen` adds DLSS frame generation, `-Preload` makes every shader first (about six minutes
-after an update), `-SeriesX` is the full profile, which does not fit 8 GB (about 9 frames a second at a 4K output). Upstream's own
-launchers work as before.
+after an update), `-SeriesX` is the full profile, which does not fit 8 GB. `-Lab` is PortWatch
+Lab's rule: the Series X profile, 1440p shown at 4K, DLSS Quality, no frame generation (about 9.6
+frames a second on the RTX 4060). Upstream's own launchers work as before.
 
 ## Join in
 
@@ -105,7 +118,17 @@ Never post game files or links to them: they are deleted, as upstream does.
 
 ## What is not solved
 
-The city stays under 20 frames a second on this card. The card is the limit (97 % busy; the
-frame is the time inside the lists), the processor is not. What was tried and measured as noise
-on this PC: whole-program optimisation, narrower barrier waits, levels on demand, borderless full
-screen, headroom under the budget, direct alias copies.
+The city stays under 20 frames a second on this card. In the Series S profile the frame is now
+55 ms: 26 of them preparing the title's lists on the processor, 8 the card, 11 copying back what
+shaders wrote; the layer's own work on the processor is the limit there, not the card. By the
+Lab's rule it is 103 ms with 51 of them the card: about 4 GB of windows of title memory (vertices,
+indices, meshlets) stay in the PC's memory and are read over the bus, since 8 GB do not hold them
+beside 2.7 GB of render targets.
+
+Measured as noise or worse on this PC: whole-program optimisation, narrower barrier waits, levels
+on demand, borderless full screen, headroom under the budget, direct alias copies,
+`VICTORY_RESIDENCY_PRIORITY=1`, `VICTORY_TEXTURE_KEEP_FREE_MB=0`, a lower cap for buffers' copies
+(`VICTORY_CARD_BUFFERS_MB=800`: 5.9 where 9 were). `VICTORY_CARD_STEPS_LEARN=1` with
+`VICTORY_LATE_FILLS=1` cost a fifth of the frames (14.1 against 17.7). `VICTORY_SUBMIT_SPLIT=1`
+with `VICTORY_SWEEP_AHEAD=1` gave 18.6 against 18.2 on average over five pairs of runs, 3 ms less
+preparing a frame, with more flicker counted in some of them: left off.

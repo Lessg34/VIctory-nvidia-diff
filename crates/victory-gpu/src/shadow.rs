@@ -601,6 +601,43 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Whether a title buffer's copy takes its place on the card whatever the card's use, up to the
+/// copies' own cap ([`card_limits`]' second number): on an 8 GB card run as such
+/// ([`small_card_policy`]; `VICTORY_CARD_BUFFERS_FIRST=0`: only under the line, as on other
+/// cards, `=1`: on any card).
+///
+/// A copy turned down stays in the PC's memory for as long as the title keeps the buffer, and
+/// every shader that reads it reads over the bus. On such a card the world's first frame takes
+/// the card to that line (render targets, and the textures no line holds back) while the title is
+/// still making its buffers. RTX 4060 (budget 6.9 GB), Series X profile at a 4K output,
+/// 2026-12-01, the same save and route: in a run where 320 buffers (446 MB, one of 24 MB and one
+/// of 11 MB among them) were turned down in that frame, with 700 to 830 MB of copies made, 5.7
+/// frames a second and 117 ms of the card a frame, the card under its budget; in a run where the
+/// copies had reached 1,170 MB before the line, 9.4 to 9.8 and 51 ms, the card 200 to 500 MB
+/// over. What goes over the budget then is textures, which the sweep lets go of; the copies' cap
+/// bounds what this can take.
+fn card_buffers_first() -> bool {
+    static FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIRST.get_or_init(|| {
+        let first = buffers_first_for(std::env::var("VICTORY_CARD_BUFFERS_FIRST").ok().as_deref(), small_card_policy());
+        if first {
+            tracing::info!(
+                "card copies of title buffers are made up to their cap whatever the card's use (VICTORY_CARD_BUFFERS_FIRST=0: only under the line)"
+            );
+        }
+        first
+    })
+}
+
+/// [`card_buffers_first`] for a setting and a card.
+fn buffers_first_for(asked: Option<&str>, small_card: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => small_card,
+    }
+}
+
 fn card_copy_size_allowed(size: u64, least: u64) -> bool {
     size >= least && size < 1 << 30
 }
@@ -633,7 +670,8 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
         return Err(Fallback::HostUnavailable);
     }
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
+    if !card_buffers_first()
+        && let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {
         return Err(Fallback::Budget);
@@ -667,7 +705,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
+    if !card_buffers_first()
+        && let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
@@ -10711,6 +10750,9 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(Some(7188 << 20)), 1024);
         assert!(!super::small_card(None) && !super::small_card(Some(6 * GIB)) && !super::small_card(Some(8 * GIB)));
         assert!(super::small_card(Some(6900 << 20)) && super::small_card(Some(7188 << 20)));
+        // Buffers' copies before textures on such a card, unless told otherwise.
+        assert!(super::buffers_first_for(None, true) && !super::buffers_first_for(None, false));
+        assert!(!super::buffers_first_for(Some("0"), true) && super::buffers_first_for(Some(" 1 "), false));
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(12 * GIB)), 1024);
