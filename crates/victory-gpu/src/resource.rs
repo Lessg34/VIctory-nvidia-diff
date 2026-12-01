@@ -1552,6 +1552,38 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// The finest level a host copy of a placed texture may hold
+/// (`VICTORY_TEXTURE_MAX=<texels>`, unset: no cap): the first level no side of
+/// which is longer, so a texture of 4096 texels a side is held from its 1024
+/// level on with `1024`. The video memory it frees goes to card copies of title
+/// buffers (`VICTORY_CARD_BUFFERS_MB`), which spare the bus: on a 6 GB RTX 2060,
+/// 1024 texels and 1536 MiB of buffer copies took a frame from 84 to 74 ms
+/// (from fauxn9/Project-Echidna 711ec1e, after Belobug/VIctory-Belobug-AMD).
+#[cfg(windows)]
+fn cap_level(desc: &ResourceDesc) -> u32 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_TEXTURE_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&m| m >= 16)
+            .unwrap_or(0);
+        if most != 0 {
+            tracing::info!(texels = most, "placed textures are held from the level no longer than this on (VICTORY_TEXTURE_MAX)");
+        }
+        most
+    });
+    if most == 0 || desc.mip_levels <= 1 {
+        return 0;
+    }
+    let side = desc.width.max(u64::from(desc.height));
+    let mut level = 0u32;
+    while (side >> level) > most && level + 1 < u32::from(desc.mip_levels) {
+        level += 1;
+    }
+    level
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
 /// formats in whole blocks).
@@ -1635,6 +1667,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    let first = first.max(cap_level(&r.desc));
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -2334,7 +2367,11 @@ fn hosted_with(
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
+            let capped = cap_level(&r.desc);
+            let first = match wanted.min(viewed) {
+                u32::MAX => capped,
+                first => first.max(capped),
+            };
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
             }
