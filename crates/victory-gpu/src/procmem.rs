@@ -191,6 +191,84 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
+/// Whether the private memory at host addresses is listed by allocation, once a minute
+/// (`VICTORY_PROCESS_REGIONS=1`; off by default). The layer's counters name its host copies and
+/// its shaders; the rest of the private bytes at host addresses (6 to 8 GB of 20 in play on a
+/// 16 GB PC, 2026-12-01) is the driver's, the allocator's and the process heaps', and only the
+/// address space says how it is cut: many small allocations are a heap's, a few of hundreds of MiB
+/// are the driver's or reserved arenas.
+fn regions_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_REGIONS").is_some_and(|v| v == "1"))
+}
+
+/// One allocation's committed private pages: its base, their bytes, the regions they are in, and
+/// the protection of the first.
+type Allocation = (usize, u64, u32, u32);
+
+/// Sums committed private regions (allocation base, bytes, protection) by allocation.
+fn by_allocation(regions: impl IntoIterator<Item = (usize, u64, u32)>) -> Vec<Allocation> {
+    let mut all: std::collections::BTreeMap<usize, (u64, u32, u32)> = std::collections::BTreeMap::new();
+    for (base, bytes, protection) in regions {
+        let entry = all.entry(base).or_insert((0, 0, protection));
+        entry.0 += bytes;
+        entry.1 += 1;
+    }
+    all.into_iter().map(|(base, (bytes, regions, protection))| (base, bytes, regions, protection)).collect()
+}
+
+/// The committed private regions at host addresses: allocation base, bytes, protection.
+fn host_private_regions() -> Vec<(usize, u64, u32)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut out = Vec::new();
+    let mut at = HOST;
+    loop {
+        // SAFETY: plain data the call fills in; it reads the address space's bookkeeping.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let read = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if read == 0 || info.RegionSize == 0 {
+            break;
+        }
+        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+            out.push((info.AllocationBase as usize, info.RegionSize as u64, info.Protect));
+        }
+        match (info.BaseAddress as usize).checked_add(info.RegionSize) {
+            Some(next) if next > at => at = next,
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The text of the allocations' line: totals by size of allocation, and the largest.
+fn regions_text(mut all: Vec<Allocation>) -> String {
+    const MIB: u64 = 1 << 20;
+    const EDGES: [(u64, &str); 6] =
+        [(MIB, "under 1 MiB"), (4 * MIB, "1 to 4"), (16 * MIB, "4 to 16"), (64 * MIB, "16 to 64"), (256 * MIB, "64 to 256"), (u64::MAX, "256 and more")];
+    let mut buckets = [(0u64, 0u64); 6];
+    for &(_, bytes, _, _) in &all {
+        let at = EDGES.iter().position(|&(edge, _)| bytes < edge).unwrap_or(5);
+        buckets[at].0 += 1;
+        buckets[at].1 += bytes;
+    }
+    let total: u64 = all.iter().map(|a| a.1).sum();
+    let sizes: Vec<String> =
+        EDGES.iter().zip(buckets).map(|(&(_, name), (n, bytes))| format!("{name}: {n} ({} MB)", bytes >> 20)).collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1));
+    let largest: Vec<String> = all
+        .iter()
+        .take(20)
+        .map(|&(base, bytes, regions, protection)| format!("{base:#x} {} MB in {regions} (protection {protection:#x})", bytes >> 20))
+        .collect();
+    format!(
+        "{} MB in {} allocations; by an allocation's committed MiB: {}; the largest: {}",
+        total >> 20,
+        all.len(),
+        sizes.join(", "),
+        largest.join(", ")
+    )
+}
+
 /// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -216,6 +294,14 @@ pub(crate) fn line() {
 
 fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
+    static LISTED: AtomicU64 = AtomicU64::new(0);
+    // (Every twelfth line: once a minute.)
+    if regions_on() && LISTED.fetch_add(1, Relaxed).is_multiple_of(12) {
+        tracing::info!(
+            "process memory, private at host addresses by allocation (VICTORY_PROCESS_REGIONS=1): {}",
+            regions_text(by_allocation(host_private_regions()))
+        );
+    }
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
     let census = tally(committed_regions(), |at| at < HOST);
@@ -301,6 +387,18 @@ mod tests {
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
         Region { base, size, kind }
+    }
+
+    /// Regions of one allocation are one entry, and the line sorts allocations by size.
+    #[test]
+    fn private_regions_are_summed_by_allocation() {
+        const MIB: u64 = 1 << 20;
+        let all = by_allocation([(0x10, 3 * MIB, 4), (0x10, 2 * MIB, 4), (0x20, 300 * MIB, 0x404), (0x30, 4096, 4)]);
+        assert_eq!(all, vec![(0x10, 5 * MIB, 2, 4), (0x20, 300 * MIB, 1, 0x404), (0x30, 4096, 1, 4)]);
+        let text = regions_text(all);
+        assert!(text.starts_with("305 MB in 3 allocations"), "{text}");
+        assert!(text.contains("under 1 MiB: 1 (0 MB)") && text.contains("4 to 16: 1 (5 MB)") && text.contains("256 and more: 1 (300 MB)"), "{text}");
+        assert!(text.contains("the largest: 0x20 300 MB in 1 (protection 0x404), 0x10 5 MB in 2 (protection 0x4)"), "{text}");
     }
 
     #[test]
