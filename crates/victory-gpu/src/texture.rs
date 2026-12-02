@@ -1143,15 +1143,17 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 /// their memory starts: `(start, resource)`, and each resource's start. Kept
 /// only with `VICTORY_STREAM_BOUND` (`crate::shadow::stream_bound`). Port of
 /// VIctory-SandBar e4142045 (SandBar-developer), GPL-3.0.
+/// (Read on every root view a mesh program streams through, by all recording
+/// threads: a read-write lock, written only when a texture comes or goes.)
 #[allow(clippy::type_complexity)]
-static LIVE: Mutex<(std::collections::BTreeSet<(usize, usize)>, Option<HashMap<usize, usize>>)> =
-    Mutex::new((std::collections::BTreeSet::new(), None));
+static LIVE: std::sync::RwLock<(std::collections::BTreeSet<(usize, usize)>, Option<HashMap<usize, usize>>)> =
+    std::sync::RwLock::new((std::collections::BTreeSet::new(), None));
 
 fn live_add(resource: usize, start: usize) {
     if !crate::shadow::stream_bound() {
         return;
     }
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (set, starts) = &mut *live;
     if let Some(old) = starts.get_or_insert_with(HashMap::new).insert(resource, start) {
         set.remove(&(old, resource));
@@ -1163,10 +1165,30 @@ fn live_remove(resource: usize) {
     if !crate::shadow::stream_bound() {
         return;
     }
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (set, starts) = &mut *live;
     if let Some(start) = starts.as_mut().and_then(|m| m.remove(&resource)) {
         set.remove(&(start, resource));
+    }
+}
+
+/// The title freed, decommitted, remapped or unmapped `[at, at + len)`: textures whose memory
+/// starts there leave the index, though their resources may live on. A
+/// texture whose memory is gone ends no stream: one placed there later is
+/// added when its staging is made.
+pub(crate) fn live_freed(at: usize, len: usize) {
+    if !crate::shadow::stream_bound() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    let gone: Vec<(usize, usize)> = set.range((at, 0)..(end, 0)).copied().collect();
+    for (start, resource) in gone {
+        set.remove(&(start, resource));
+        if let Some(m) = starts.as_mut() {
+            m.remove(&resource);
+        }
     }
 }
 
@@ -1174,7 +1196,7 @@ fn live_remove(resource: usize) {
 /// below `limit` starts: the end of a mesh's vertex stream at `address`, which
 /// the title streams in beside its textures (`crate::shadow::find_stream`).
 pub(crate) fn next_texture_after(address: usize, limit: usize) -> Option<usize> {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let live = LIVE.read().unwrap_or_else(|e| e.into_inner());
     next_after(&live.0, address, limit)
 }
 

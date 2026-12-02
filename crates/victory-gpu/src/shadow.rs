@@ -9126,7 +9126,15 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// whole windows. Pays only with a grid finer than the cell
 /// (`VICTORY_WINDOW_KB`): on the 4 MiB grid a sized ask names its whole cell
 /// all the same. The texture index behind it ([`crate::texture::next_texture_after`])
-/// is kept only with the switch. Port of VIctory-SandBar e4142045
+/// is kept only with the switch; a texture leaves it when the title releases
+/// it, or frees, decommits, remaps or unmaps its memory.
+///
+/// The risk: a stream that really reaches past a texture's start (memory the
+/// title reuses for vertices while the texture resource lives on, a texture
+/// placed over a buffer, a change the index does not hear of) gets a window
+/// that ends early, and a shader reading past it reads zeros: collapsed or
+/// exploded geometry. A drive with the switch on watches characters and
+/// vehicles for broken meshes. Port of VIctory-SandBar e4142045
 /// (SandBar-developer), GPL-3.0. Read once.
 pub(crate) fn stream_bound() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
