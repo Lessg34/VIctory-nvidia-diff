@@ -686,10 +686,23 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
     match p.made.get() {
         Some(made) => made.as_ref(),
         None => {
-            start(p, REQUESTED);
+            start(p, if fallback_later() { EARLY } else { REQUESTED });
             None
         }
     }
+}
+
+/// Whether a pipeline asked for by a draw that has another to fall back on
+/// ([`made_or_start`]: the sample-masked twins) is queued with the early
+/// ones, made once no draw waits for a pipeline, instead of with those draws
+/// wait for, in the order asked. On by default; `VICTORY_FALLBACK_LATER=0`:
+/// with the waited ones, as before. In a play session past the reference
+/// route (2026-12-02), 239 of the 1,194 pipelines made while playing were
+/// these twins, 0.8 s each on a worker (193 s in all), ahead of pipelines
+/// that froze the frame while they waited.
+fn fallback_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FALLBACK_LATER").is_none_or(|v| v != "0"))
 }
 
 /// The pipelines a frame's draws were dropped for, logged when the next
@@ -1147,6 +1160,20 @@ fn wait(p: &Pending, frame: u64) {
             character = p.character,
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+        );
+    }
+    // Every wait a frame can feel, with what it was for (the line above is
+    // only for passes over the screen past half a second).
+    if waited >= Duration::from_millis(20) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made = p.made.get().is_some(),
+            frame,
+            screen = p.screen,
+            state = p.queue_state.load(Ordering::Relaxed),
+            key = %p.key,
+            shaders = ?p.shaders,
+            "a draw waited for its pipeline"
         );
     }
     if screen && p.made.get().is_none() {

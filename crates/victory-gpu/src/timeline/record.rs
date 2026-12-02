@@ -460,6 +460,11 @@ struct Asked {
     /// Seconds without a present after which what was recorded is written
     /// all the same (0: never).
     stall: f64,
+    /// `VICTORY_TIMELINE_LONG=<ms>`: a recording is written only if one of
+    /// its frames took that long; one without is dropped and the next begins
+    /// at once, for the same place in the list of times (0: every one is
+    /// written). A freeze comes when it comes: this waits for one.
+    long_ms: f64,
     started: std::time::Instant,
 }
 
@@ -497,6 +502,7 @@ fn asked() -> Option<&'static Asked> {
                 after,
                 frames: frames.clamp(1, 60),
                 stall: number("VICTORY_TIMELINE_STALL").unwrap_or(10.0).max(0.0),
+                long_ms: number("VICTORY_TIMELINE_LONG").unwrap_or(0.0).max(0.0),
                 started: std::time::Instant::now(),
             })
         })
@@ -517,6 +523,10 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// The longest frame of the recording so far, in ticks, and how many
+    /// recordings were dropped for want of a long one (`VICTORY_TIMELINE_LONG`).
+    longest: u64,
+    dropped: u64,
 }
 
 static STAGE: Mutex<Stage> = Mutex::new(Stage {
@@ -526,7 +536,12 @@ static STAGE: Mutex<Stage> = Mutex::new(Stage {
     made: 0,
     writing: false,
     before: None,
+    longest: 0,
+    dropped: 0,
 });
+
+/// Which recording goes on: the thread that watches for a hang is of one.
+static RECORDING: AtomicU64 = AtomicU64::new(0);
 
 /// When the last present came back ([`ticks`]).
 static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
@@ -536,7 +551,8 @@ pub(crate) fn presented() {
     let Some(asked) = asked() else {
         return;
     };
-    LAST_PRESENT.store(ticks(), Ordering::Relaxed);
+    let now = ticks();
+    let last = LAST_PRESENT.swap(now, Ordering::Relaxed);
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&after) = asked.after.get(stage.made) else {
         return;
@@ -554,8 +570,12 @@ pub(crate) fn presented() {
     }
     if !stage.began {
         stage.began = true;
+        stage.longest = 0;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        if stage.dropped == 0 {
+            tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        }
+        RECORDING.fetch_add(1, Ordering::Relaxed);
         begin();
         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
@@ -568,10 +588,46 @@ pub(crate) fn presented() {
     }
     frame();
     stage.frames += 1;
+    stage.longest = stage.longest.max(now.saturating_sub(last));
     if stage.frames < asked.frames {
         return;
     }
+    if asked.long_ms > 0.0 && (micros(stage.longest) as f64) < asked.long_ms * 1000.0 {
+        drop_recording(stage);
+        return;
+    }
+    if asked.long_ms > 0.0 {
+        tracing::info!(
+            longest_ms = micros(stage.longest) / 1000,
+            dropped = stage.dropped,
+            "the timeline has a long frame: written (VICTORY_TIMELINE_LONG)"
+        );
+    }
+    stage.dropped = 0;
     write(asked, stage, after, "");
+}
+
+/// The recording had no long frame (`VICTORY_TIMELINE_LONG`): it ends
+/// unwritten, on a thread of its own, and the next one begins at the first
+/// present after that.
+fn drop_recording(mut stage: std::sync::MutexGuard<'_, Stage>) {
+    stage.writing = true;
+    stage.before = None;
+    stage.dropped += 1;
+    drop(stage);
+    let forget = || {
+        // As for a recording that is written: the spans under way end, and
+        // the card has run the stamped submissions, before their places are
+        // given out again.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(end());
+        crate::host::timeline_restart();
+        let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+        (stage.began, stage.frames, stage.writing) = (false, 0, false);
+    };
+    if std::thread::Builder::new().name("victory-timeline".into()).spawn(forget).is_err() {
+        tracing::warn!("no thread to end the timeline's recording");
+    }
 }
 
 /// While a recording goes on: if no present comes for `VICTORY_TIMELINE_STALL`
@@ -581,10 +637,12 @@ fn watch() {
         return;
     };
     let most = (asked.stall * frequency() as f64) as u64;
+    let recording = RECORDING.load(Ordering::Relaxed);
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-        if !stage.began || stage.writing {
+        // (Another recording began meanwhile: it has its own watch.)
+        if !stage.began || stage.writing || RECORDING.load(Ordering::Relaxed) != recording {
             return;
         }
         let waited = ticks().saturating_sub(LAST_PRESENT.load(Ordering::Relaxed));

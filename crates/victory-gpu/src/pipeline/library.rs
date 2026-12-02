@@ -996,7 +996,9 @@ pub(crate) fn pipeline(
         loaded
     };
     let load_took = began.elapsed();
-    if load_took >= std::time::Duration::from_secs(2) {
+    // (From 50 ms: a draw may wait for it, and half a second is a freeze; it
+    // was told from 2 s on only.)
+    if load_took >= std::time::Duration::from_millis(50) {
         // Splits a slow load into the wait for a turn and the same name,
         // the wait for a save, and the driver's own call.
         tracing::info!(
@@ -1033,6 +1035,16 @@ pub(crate) fn pipeline(
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    // Which pipeline a run still makes, when, and why the library did not have
+    // it: a draw that waits for one is a freeze of that length (a few a run).
+    tracing::info!(
+        name,
+        ms = began.elapsed().as_millis() as u64,
+        load_ms = load_took.as_millis() as u64,
+        refused = %refused,
+        label = %LABEL.with(|l| l.borrow().clone()),
+        "host pipeline made, not loaded from the library"
+    );
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -1128,10 +1140,25 @@ pub(crate) fn save_while_busy() {
 /// Stores `pso` as `name`; the caller holds `library.saving` for reading.
 fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
     let _call = call("store", &name.to_string());
+    let began = std::time::Instant::now();
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
+    let stored = unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) };
+    if stored.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+    }
+    // The worker that made the pipeline stores it before the draws that wait
+    // for it get it: a store that waits (behind loads in the driver) is their
+    // wait too.
+    let ms = began.elapsed().as_millis() as u64;
+    if ms >= 20 || stored.is_err() {
+        tracing::info!(
+            name = %name,
+            ms,
+            stored = stored.is_ok(),
+            loads_running = loads_running(),
+            "pipeline library: a store took long or was refused"
+        );
     }
 }
 
