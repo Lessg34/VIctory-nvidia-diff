@@ -1366,7 +1366,7 @@ fn same(at: *const u8, bytes: &[u8]) -> bool {
 }
 
 /// The process's working set in MB.
-fn working_set_mb() -> u64 {
+pub(crate) fn working_set_mb() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.

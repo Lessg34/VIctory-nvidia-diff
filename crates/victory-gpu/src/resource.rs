@@ -3427,7 +3427,7 @@ fn flush_idle_ms(kind: u8) -> (u64, u64) {
 /// Gives the process's working set back to the system: what is touched again
 /// comes back from memory (or the page file) by a fault each.
 #[cfg(windows)]
-fn empty_working_set() -> bool {
+pub(crate) fn empty_working_set() -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn K32EmptyWorkingSet(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
