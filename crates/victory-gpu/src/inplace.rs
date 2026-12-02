@@ -550,6 +550,11 @@ pub(crate) enum From {
 
 /// Opens a heap on memory the process has.
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
+    match from {
+        From::Region(at) => crate::trim::opened_whole(at),
+        From::Part(at, bytes) => crate::trim::opened_part(at, bytes),
+        From::Section(_) => {}
+    }
     // SAFETY: the calls take an address or a handle and check both
     // themselves; a refusal is an error code.
     unsafe {
