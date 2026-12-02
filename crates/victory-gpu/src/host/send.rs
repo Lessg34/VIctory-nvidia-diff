@@ -247,6 +247,20 @@ impl InUse {
             out,
         }
     }
+
+    /// Of each class, the spares a give-back keeps whatever the cap ([`given_back`]): as many as
+    /// were in use at once in the window `seen` or since its last sweep, less those in use now.
+    /// None with no window (before the first sweep, or `VICTORY_SEND_KEEP_SECONDS=0`).
+    fn wanted_back(&self, seen: &std::collections::VecDeque<Sweep>) -> [u32; CLASSES] {
+        if seen.is_empty() {
+            return [0; CLASSES];
+        }
+        let window = wanted(seen);
+        std::array::from_fn(|class| {
+            let most = window[class].max(self.most[class].load(Ordering::Relaxed));
+            most.saturating_sub(self.now[class].load(Ordering::Relaxed))
+        })
+    }
 }
 
 static IN_USE: InUse = InUse::new();
@@ -454,6 +468,25 @@ fn staying(sizes: &[u64], line: &Line) -> Vec<bool> {
     stay
 }
 
+/// Which of the spares of `sizes` stay when one has come back ([`give_back`]): of each class the
+/// `wanted` many ([`InUse::wanted_back`]), whatever they come to; of the others the biggest go
+/// while the spares are over `most` bytes ([`kept`]), as all of them did before.
+fn given_back(sizes: &[u64], wanted: [u32; CLASSES], most: u64) -> Vec<bool> {
+    let wanted = staying(sizes, &Line { wanted, need: 0, floor: 0, room: 0 });
+    let mut stay = vec![true; sizes.len()];
+    let mut others: Vec<usize> = (0..sizes.len()).filter(|&i| !wanted[i]).collect();
+    others.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    let mut bytes: u64 = sizes.iter().sum();
+    for i in others {
+        if bytes <= most {
+            break;
+        }
+        bytes -= sizes[i];
+        stay[i] = false;
+    }
+    stay
+}
+
 /// Lets spares go on a thread of their own, so that the submitting thread
 /// (the sweep's, and the one giving memory back) does not wait while the
 /// driver unmaps and frees each buffer; here if that thread cannot be had.
@@ -583,19 +616,26 @@ pub(super) fn give_back(mut memory: Memory) {
         let_go(vec![memory]);
         return;
     }
+    // What the window had in use at once stays, over [`kept`] or not: on a host with under 24 GiB of
+    // RAM that is 128 MiB, about what two frames in the air need, and with the biggest let go
+    // first the 64 and 32 MiB ones were made again all through play (12 to 38 buffers, 336 to
+    // 1,040 MiB between two sweeps on an RTX 5070 with 15.1 GB of RAM, each waited for until it
+    // was resident with 0.3 GB of the PC's memory free).
+    let wanted = if crate::residency::critical_commit() {
+        [0; CLASSES]
+    } else {
+        IN_USE.wanted_back(&SEEN.lock().unwrap_or_else(|e| e.into_inner()))
+    };
     let most = kept();
-    let mut going = Vec::new();
-    {
+    let going: Vec<Memory> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.push(memory);
-        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-        let mut bytes: u64 = spare.iter().map(|m| m.size).sum();
-        while bytes > most && !spare.is_empty() {
-            let gone = spare.remove(0);
-            bytes -= gone.size;
-            going.push(gone);
-        }
-    }
+        let sizes: Vec<u64> = spare.iter().map(|m| m.size).collect();
+        let (stay, going): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *spare).into_iter().zip(given_back(&sizes, wanted, most)).partition(|(_, stays)| *stays);
+        *spare = stay.into_iter().map(|(m, _)| m).collect();
+        going.into_iter().map(|(m, _)| m).collect()
+    };
     let_go(going);
 }
 
@@ -1408,6 +1448,11 @@ mod tests {
     /// the first frame of second 1 also sends `burst`. For each second: the
     /// send memories made, and the MiB of spares after its sweep.
     fn walk(sweeps: usize, in_air: usize, free: u64, frames: &[&[u64]], burst: &[u64]) -> (Vec<usize>, Vec<u64>) {
+        walk_on(CAP, sweeps, in_air, free, frames, burst)
+    }
+
+    /// [`walk`] on a host whose [`kept`] is `cap` (128 MiB with under 24 GiB of RAM).
+    fn walk_on(cap: u64, sweeps: usize, in_air: usize, free: u64, frames: &[&[u64]], burst: &[u64]) -> (Vec<usize>, Vec<u64>) {
         let used = InUse::new();
         let mut seen = VecDeque::new();
         let mut spare: Vec<u64> = Vec::new();
@@ -1415,7 +1460,7 @@ mod tests {
         let (mut made, mut kept) = (Vec::new(), Vec::new());
         for second in 0..7 {
             remember(&mut seen, used.roll(), sweeps);
-            spare = trimmed(spare, &trim_line(false, &seen, free, CAP));
+            spare = trimmed(spare, &trim_line(false, &seen, free, cap));
             kept.push(spare.iter().sum::<u64>() / MIB);
             let mut n = 0;
             for frame in 0..20 {
@@ -1446,10 +1491,8 @@ mod tests {
                         }
                         used.back(memory, need);
                         spare.push(memory);
-                        spare.sort_by_key(|&s| std::cmp::Reverse(s));
-                        while spare.iter().sum::<u64>() > CAP {
-                            spare.remove(0);
-                        }
+                        let stay = given_back(&spare, used.wanted_back(&seen), cap);
+                        spare = spare.into_iter().zip(stay).filter(|&(_, stays)| stays).map(|(size, _)| size).collect();
                     }
                 }
             }
@@ -1484,6 +1527,62 @@ mod tests {
         }
         // The hot floor alone: 4 made again every second.
         assert_eq!(walk(0, 3, 0, JITTER, &[]).0, [13, 4, 4, 4, 4, 4, 4]);
+    }
+
+    /// A 16 GB PC ([`kept`] is 128 MiB there): what comes back stays while the window had it in use,
+    /// as on a large host. Held to 128 MiB with the biggest let go first, the 64 and 32 MiB ones
+    /// were made again all through play: 12 to 38 buffers and 336 to 1,040 MiB made and let go
+    /// between two sweeps (RTX 5070, 15.1 GB of RAM, 2026-12-02), each one waited for until it was
+    /// resident.
+    #[test]
+    fn a_small_host_keeps_what_the_window_used_when_it_comes_back() {
+        for free in [0, 512 * MIB] {
+            assert_eq!(walk_on(128 * MIB, 10, 3, free, JITTER, &[]).0, [13, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(walk_on(128 * MIB, 10, 2, free, STEADY, &[]).0, [6, 0, 0, 0, 0, 0, 0]);
+        }
+        // No window (`VICTORY_SEND_KEEP_SECONDS=0`): held to the cap, the biggest first, as before.
+        assert!(walk_on(128 * MIB, 0, 3, 0, JITTER, &[]).0[1..].iter().all(|&made| made > 0));
+    }
+
+    #[test]
+    fn a_give_back_lets_the_biggest_go_first_but_never_what_the_window_wants() {
+        let sizes = [64 * MIB, 32 * MIB, 32 * MIB, 16 * MIB, 8 * MIB];
+        // Nothing wanted: the biggest go while the spares are over the cap, as before.
+        assert_eq!(given_back(&sizes, [0; CLASSES], 128 * MIB), [false, true, true, true, true]);
+        assert_eq!(given_back(&sizes, [0; CLASSES], 40 * MIB), [false, false, false, true, true]);
+        assert_eq!(given_back(&sizes, [0; CLASSES], 768 * MIB), [true; 5]);
+        // The 64 MiB one is wanted: it stays, and the next biggest go in its place.
+        let wanted = one_of_each(&[64 * MIB]);
+        assert_eq!(given_back(&sizes, wanted, 128 * MIB), [true, false, true, true, true]);
+        // Everything wanted: all stay, over the cap or not.
+        let mut all = one_of_each(&[64 * MIB, 16 * MIB, 8 * MIB]);
+        all[class(32 * MIB)] = 2;
+        assert_eq!(given_back(&sizes, all, 0), [true; 5]);
+    }
+
+    #[test]
+    fn what_comes_back_is_wanted_while_the_window_or_this_sweep_had_it_out() {
+        let used = InUse::new();
+        let mut seen = VecDeque::new();
+        used.lend(64 * MIB, 64 * MIB);
+        used.lend(32 * MIB, 32 * MIB);
+        used.lend(32 * MIB, 32 * MIB);
+        used.back(32 * MIB, 32 * MIB);
+        // No window yet (before the first sweep, or `VICTORY_SEND_KEEP_SECONDS=0`): nothing is wanted.
+        assert_eq!(used.wanted_back(&seen), [0; CLASSES]);
+        remember(&mut seen, Sweep::default(), 1);
+        // One 32 MiB back in a sweep that had two out at once: one spare of that class.
+        assert_eq!(used.wanted_back(&seen), one_of_each(&[32 * MIB]));
+        used.back(64 * MIB, 64 * MIB);
+        used.back(32 * MIB, 32 * MIB);
+        let mut all = one_of_each(&[64 * MIB]);
+        all[class(32 * MIB)] = 2;
+        assert_eq!(used.wanted_back(&seen), all);
+        // After the sweep the window remembers it; once it has passed, nothing is wanted.
+        remember(&mut seen, used.roll(), 1);
+        assert_eq!(used.wanted_back(&seen), all);
+        remember(&mut seen, used.roll(), 1);
+        assert_eq!(used.wanted_back(&seen), [0; CLASSES]);
     }
 
     #[test]
