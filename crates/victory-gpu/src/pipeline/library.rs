@@ -1053,6 +1053,13 @@ pub(crate) fn pipeline(
         )
     });
     note_live(&wide, &pso);
+    if store_aside() {
+        // Handed to the draws that wait for it now; stored by the storing
+        // thread between loads ([`storer`]), or by the next save.
+        LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
+        storer();
+        return Ok(pso);
+    }
     let _all = one_call();
     match library.saving.try_read() {
         Ok(_stores) => store(library, &wide, &pso),
@@ -1171,6 +1178,71 @@ fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
 fn store_later() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pipeline made afresh is stored in the library by a thread of
+/// its own ([`storer`]), after the draws that wait for it have it, instead of
+/// by the worker that made it, before they do. On by default;
+/// `VICTORY_LIBRARY_STORE_ASIDE=0`: by the worker, as before. With the
+/// driver's cache warm a pipeline is made in 0 to 16 ms, but its store took
+/// 20 to 775 ms (136 on average, 43 of 178 in a run on the heist route of
+/// 2026-12-02, most beside a load), and the draw waited for the store:
+/// a pipeline made in 16 ms froze its frame 280 ms.
+fn store_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// Longest a pipeline waits in [`LATER`] for a moment no load runs: past
+/// it, it is stored beside the loads.
+const STORE_ASIDE_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Starts, once, the thread that stores the pipelines of [`LATER`], one at
+/// a time and only while no load is in the driver (a load is what a draw
+/// waits for, and a store beside it held it back: the library synchronises
+/// its calls), each at most [`STORE_ASIDE_MOST`] after it was made. A save
+/// stores what is left first ([`save`]).
+///
+/// At the priority of the other threads, not below: inside a store the
+/// thread holds the library's own lock, and one the system keeps off the
+/// processors while the title's threads fill them would hold it over the
+/// loads that draws wait for.
+fn storer() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-pipelines-store".into()).spawn(|| {
+            let mut oldest: Option<std::time::Instant> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let Some(library) = library() else { continue };
+                if LATER.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    oldest = None;
+                    continue;
+                }
+                let since = *oldest.get_or_insert_with(std::time::Instant::now);
+                if loads_running() && since.elapsed() < STORE_ASIDE_MOST {
+                    continue;
+                }
+                // A save writing the library out stores what is left itself.
+                let Ok(_stores) = library.saving.try_read() else { continue };
+                let _all = one_call();
+                loop {
+                    let next = LATER.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                    let Some((name, Later(pso))) = next else { break };
+                    store(library, &name, &pso);
+                    if loads_running() && since.elapsed() < STORE_ASIDE_MOST {
+                        break;
+                    }
+                }
+                if LATER.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    oldest = None;
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread to store pipelines in the library: stored at the next save");
+        }
+    });
 }
 
 /// A pipeline made during a save, for [`LATER`].

@@ -192,6 +192,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let names = known::names(&dir, &candidates, jobs);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
     let (mut all, reused, twins) = to_make(&candidates, &names, &done, again);
+    // `VICTORY_WARM_MASKED=1`: the pipelines' twins for draws under the
+    // console's sample mask, under their own names and the same marks. One
+    // with no name has no twin (no pixel shader): nothing to make. The slow
+    // list and the quarantine are the pipelines' own, and stay as they are.
+    let masked = known::masked_twins();
+    if masked {
+        let named: HashSet<usize> =
+            candidates.iter().zip(&names).filter(|(_, name)| name.is_some()).map(|(&n, _)| n).collect();
+        all.retain(|n| named.contains(n));
+        println!("VICTORY_WARM_MASKED: the pipelines' twins for draws under the sample mask, not the pipelines");
+    }
     all.truncate(limit.unwrap_or(usize::MAX));
     let names: std::collections::HashMap<usize, String> =
         candidates.iter().copied().zip(names).filter_map(|(n, name)| Some((n, name?))).collect();
@@ -228,7 +239,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         let mut rest = chunk;
                         while !rest.is_empty() {
                             let (made, ended) = child(rest, |n, ms, there| {
-                                if ms >= SLOW_MS {
+                                if ms >= SLOW_MS && !masked {
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
                                 lock(&answered).insert(n);
@@ -257,7 +268,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 (Some(why), Some((&n, after))) => {
                                     // The one it was at.
                                     println!("pipeline {n} {}: {why}", keys[n]);
-                                    let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
+                                    if !masked {
+                                        let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
+                                    }
                                     lock(&answered).insert(n);
                                     lock(&state).2 += 1;
                                     rest = after;
@@ -483,12 +496,21 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
+        const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+        // `VICTORY_WARM_PRIORITY=normal`: the processes that make pipelines run
+        // as any program does, for a warm the PC is left to (with `--jobs` at
+        // the number of logical processors); unset: idle, so that the PC
+        // stays usable beside it, as before.
+        let class = match std::env::var("VICTORY_WARM_PRIORITY") {
+            Ok(v) if v.trim().eq_ignore_ascii_case("normal") => NORMAL_PRIORITY_CLASS,
+            _ => IDLE_PRIORITY_CLASS,
+        };
         Command::new(exe)
             .args(["warm", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
+            .creation_flags(class)
             .spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None) };

@@ -455,6 +455,30 @@ pub fn made_for() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// `VICTORY_WARM_MASKED=1`: [`names`] and [`make`] take, in place of each
+/// pipeline, its twin for draws under the console's sample mask
+/// (`host_pipeline_masked`: the pixel shader translated to discard the pixels
+/// the mask leaves out); a pipeline without a pixel shader has none. A run
+/// makes a twin the first time a draw comes under a mask, and no warm made
+/// them: in a play session past the reference route (2026-12-02) 239 of the
+/// 1,194 pipelines made while playing were twins, 0.8 s each, and standing
+/// 13 minutes at one place made 124 more, up to 8.8 s each, on every worker
+/// at once.
+pub fn masked_twins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_MASKED").is_some_and(|v| v == "1"))
+}
+
+/// `shaders`, or with [`masked_twins`] those of the pipeline's twin (`None`:
+/// it has none).
+fn twin(mut shaders: Vec<Arc<Shader>>) -> Option<Vec<Arc<Shader>>> {
+    if masked_twins() {
+        let pixel = shaders.iter().position(|s| s.stage == "pixel")?;
+        shaders[pixel] = shaders[pixel].masked();
+    }
+    Some(shaders)
+}
+
 /// The library name of each pipeline of `which` (numbers in the file), in
 /// that order, as this process makes it (`HostPipeline::name_of`): the hash
 /// of its translated code, root signature and graphics state. `None` where
@@ -494,8 +518,9 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
                     (t..entries.len())
                         .step_by(threads)
                         .map(|i| {
-                            let name = parse(&entries[i], &mut read)
-                                .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
+                            let name = parse(&entries[i], &mut read).and_then(|(shaders, g)| {
+                                HostPipeline::name_of(&twin(shaders)?, g.as_deref())
+                            });
                             (i, name)
                         })
                         .collect()
@@ -559,7 +584,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         each(*n, None);
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .and_then(|(shaders, g)| HostPipeline::new(&twin(shaders)?, g.as_deref()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }

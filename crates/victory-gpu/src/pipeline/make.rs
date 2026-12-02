@@ -85,6 +85,10 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// Asked for by a draw that has another pipeline to fall back on
+    /// ([`made_or_start`]), and taken by a worker from [`Queue::fallback`].
+    fallback: AtomicBool,
+    was_fallback: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -371,6 +375,8 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            fallback: AtomicBool::new(false),
+            was_fallback: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -686,17 +692,36 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
     match p.made.get() {
         Some(made) => made.as_ref(),
         None => {
-            start(p, if fallback_later() { EARLY } else { REQUESTED });
+            if fallback_later() {
+                p.fallback.store(true, Ordering::Relaxed);
+                start(p, EARLY);
+            } else {
+                start(p, REQUESTED);
+            }
             None
         }
     }
 }
 
+/// How many workers at once make pipelines of [`Queue::fallback`]
+/// (`VICTORY_FALLBACK_WORKERS`, 1 to 64, default 2). One whose driver compile
+/// is not in the driver's cache takes seconds: standing 13 minutes at one
+/// place (2026-12-02), 124 sample-masked twins took 133 s, up to 8.8 s each,
+/// on all eight workers at once, and a draw waited 1.9 s for a pipeline
+/// made in milliseconds once a worker was free.
+fn fallback_most() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_FALLBACK_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2).clamp(1, 64)
+    })
+}
+
 /// Whether a pipeline asked for by a draw that has another to fall back on
-/// ([`made_or_start`]: the sample-masked twins) is queued with the early
-/// ones, made once no draw waits for a pipeline, instead of with those draws
-/// wait for, in the order asked. On by default; `VICTORY_FALLBACK_LATER=0`:
-/// with the waited ones, as before. In a play session past the reference
+/// ([`made_or_start`]: the sample-masked twins) goes in a list of its own
+/// ([`Queue::fallback`]), taken once no draw waits for a pipeline and nothing
+/// is left of the early and slow lists, by [`fallback_most`] workers at most,
+/// instead of with those draws wait for, in the order asked. On by default;
+/// `VICTORY_FALLBACK_LATER=0`: with the waited ones, as before. In a play session past the reference
 /// route (2026-12-02), 239 of the 1,194 pipelines made while playing were
 /// these twins, 0.8 s each on a worker (193 s in all), ahead of pipelines
 /// that froze the frame while they waited.
@@ -1354,6 +1379,11 @@ struct Queue {
     early_compute_cap: usize,
     /// Compute ones being made by the workers ([`compute_ahead_places`]).
     compute_now: usize,
+    /// Those a draw asked for that has another to fall back on
+    /// ([`made_or_start`]), and how many of them are being made
+    /// ([`fallback_most`]).
+    fallback: VecDeque<Arc<Pending>>,
+    fallback_now: usize,
 }
 
 impl Queue {
@@ -1370,6 +1400,8 @@ impl Queue {
             early_compute_now: 0,
             early_compute_cap: usize::MAX,
             compute_now: 0,
+            fallback: VecDeque::new(),
+            fallback_now: 0,
         }
     }
 
@@ -1405,6 +1437,8 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if p.fallback.load(Ordering::Relaxed) {
+            self.fallback.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
@@ -1477,6 +1511,15 @@ impl Queue {
             if let Some(p) = p.as_ref().filter(|p| early && p.graphics.is_none() && self.early_compute_cap != usize::MAX) {
                 p.was_early_compute.store(true, Ordering::Relaxed);
                 self.early_compute_now += 1;
+            }
+            // Last, and few at once: the draws that asked for these have
+            // another pipeline meanwhile.
+            if p.is_none() && !asked_only && self.fallback_now < fallback_most() {
+                p = std::iter::from_fn(|| self.fallback.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+                if let Some(p) = &p {
+                    p.was_fallback.store(true, Ordering::Relaxed);
+                    self.fallback_now += 1;
+                }
             }
         }
         let p = p?;
@@ -1798,12 +1841,14 @@ fn workers() -> bool {
                         let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
                         let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
                         let compute = p.graphics.is_none() && compute_ahead_places().is_some();
-                        if slow || unasked || early_compute || compute {
+                        let fallback = p.was_fallback.swap(false, Ordering::Relaxed);
+                        if slow || unasked || early_compute || compute || fallback {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= usize::from(slow);
                             queue.unasked_now -= usize::from(unasked);
                             queue.early_compute_now -= usize::from(early_compute);
                             queue.compute_now -= usize::from(compute);
+                            queue.fallback_now -= usize::from(fallback);
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
