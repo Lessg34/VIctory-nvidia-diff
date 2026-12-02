@@ -4335,9 +4335,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
         0
     };
     crate::shadow::write_combined_freed(at, len);
-    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream.)
-    if len != 0 {
-        crate::texture::live_freed(at, len);
+    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
+    // whole allocation, no length, to the end found before it goes.)
+    if crate::shadow::stream_bound() {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::texture::live_freed(at, n);
     }
     crate::shadow::protection_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, ro_len);
