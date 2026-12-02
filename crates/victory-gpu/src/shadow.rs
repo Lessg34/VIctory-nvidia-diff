@@ -10003,7 +10003,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         let key = if unsized_ask && tails() {
-            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
         } else {
             holder(there, address, end).unwrap_or(named)
         };
