@@ -1447,6 +1447,11 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// The submission that carries its first upload from title memory
+    /// (`u64::MAX`: none yet; 0: done on a queue of its own and waited for),
+    /// stamped only under `VICTORY_SHOW_UPLOADED=1`
+    /// (`crate::descriptor::host::show_uploaded`).
+    pub(crate) uploaded_in: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -5003,10 +5008,25 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
     }
 }
 
+/// Whether the first upload stamped `at` (`HostTexture::uploaded_in`) has
+/// run, `finished` being the newest submission all before it have finished.
+#[cfg(windows)]
+pub(crate) fn upload_stamp_ran(at: u64, finished: u64) -> bool {
+    at != u64::MAX && at <= finished
+}
+
 #[cfg(windows)]
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    pub(crate) fn filled(&self) -> bool {
+        self.filled
+    }
+
+    pub(crate) fn upload_ran(&self) -> bool {
+        upload_stamp_ran(self.uploaded_in.load(std::sync::atomic::Ordering::Acquire), crate::host::submissions().1)
     }
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
@@ -5027,6 +5047,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
@@ -5056,6 +5077,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             flags,
             aliased_rt: Some(footprint),
             _overflow_tiles: Some(overflow),
@@ -5083,6 +5105,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             flags,
             aliased_rt: None,
             _overflow_tiles: None,

@@ -10412,6 +10412,9 @@ impl Host {
         batch.fill();
         next("submit: the last refreshes");
         batch.flush();
+        if crate::descriptor::host::show_uploaded() {
+            crate::descriptor::host::check_shown_early(this_submission);
+        }
         crate::watch::ask_once_end();
         split.part(2);
         next("submit: snapshots");
@@ -11971,6 +11974,9 @@ impl HostList {
             // with (back to its real state if the list does not use it).
             for (upload, first_upload) in &uploads {
                 let copy = &upload.copy;
+                if crate::descriptor::host::show_uploaded() {
+                    copy.uploaded_in.fetch_min(submission, Ordering::AcqRel);
+                }
                 let key = std::sync::Arc::as_ptr(copy) as usize;
                 // A texture cut from a block may lie where another did: what the
                 // card holds of that one is done with before the first upload
@@ -16164,6 +16170,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
         frame_times_line(&mut self.intervals);
+        if crate::descriptor::host::show_uploaded() {
+            crate::descriptor::host::log_shown_early();
+        }
         {
             // The placement ledger, every 5 seconds (see docs/memory-separation.md).
             static LAST_PLACEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
