@@ -270,6 +270,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -1256,6 +1257,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -1280,6 +1282,40 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     let _ = FUNCTIONS.set(functions);
     queue
+}
+
+/// Whether Reflex is told of its sleep each frame, on a thread of its own
+/// (`VICTORY_REFLEX_SLEEP=1`; off by default).
+///
+/// Streamline asks for the call every frame. Without one the driver sleeps in
+/// the present: 6.5 ms of every frame, short or long (RTX 5070, run
+/// k-stages), on the submitting thread, which a frame waits for.
+fn reflex_sleeps() -> bool {
+    crate::asked_for!("VICTORY_REFLEX_SLEEP")
+}
+
+/// A frame token on its way to the thread that sleeps ([`reflex_sleeps`]).
+struct Asleep(*mut abi::FrameToken);
+// SAFETY: Streamline's, which keeps the tokens of the latest frames;
+// `slReflexSleep` is thread safe.
+unsafe impl Send for Asleep {}
+
+/// `slReflexSleep` for the frame that begins, on the thread for it. A frame
+/// that begins while it still sleeps for the one before is left out.
+fn reflex_sleep(sleep: abi::SlReflexSleep, token: *mut abi::FrameToken) {
+    static LINE: OnceLock<std::sync::mpsc::SyncSender<Asleep>> = OnceLock::new();
+    let line = LINE.get_or_init(|| {
+        let (line, frames) = std::sync::mpsc::sync_channel::<Asleep>(1);
+        let _ = std::thread::Builder::new().name("victory-reflex".to_owned()).spawn(move || {
+            for Asleep(token) in frames {
+                // SAFETY: a token of ours.
+                let code = unsafe { sleep(token) };
+                once!(info, code, result = abi::result_name(code), "Streamline: Reflex sleeps on a thread of its own (VICTORY_REFLEX_SLEEP)");
+            }
+        });
+        line
+    });
+    let _ = line.try_send(Asleep(token));
 }
 
 /// Reflex low latency on (frame generation needs it) or off.
@@ -2966,6 +3002,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+        if calls.reflex_on && reflex_sleeps() && let Some(sleep) = functions.reflex_sleep {
+            reflex_sleep(sleep, next);
+        }
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
