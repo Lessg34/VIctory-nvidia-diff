@@ -89,6 +89,23 @@ fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
     pages.saturating_mul(PAGE).saturating_add(committed).min(process)
 }
 
+/// `VICTORY_XMEM_USED_MB=<n>`: the title is told it uses this many MiB,
+/// whatever the process or the title holds (unset: [`used_is_title`]'s
+/// choice). For finding what a title sizes from the figure: this one asks
+/// once, before its world, with 4,679 MB of physical pages already its own,
+/// and was told 6,583 of 7,776 MB (2026-12-03, Series S).
+fn used_fixed() -> Option<usize> {
+    static FIXED: LazyLock<Option<usize>> = LazyLock::new(|| {
+        std::env::var("VICTORY_XMEM_USED_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|mb| mb.saturating_mul(MIB))
+    });
+    *FIXED
+}
+
+/// What the title is told it uses, of our process's commit and its own use.
+fn used_told(process: usize, own: usize) -> usize {
+    used_fixed().unwrap_or(if used_is_title() { own } else { process })
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -3924,7 +3941,7 @@ fn title_memory_parts() -> (usize, usize, usize) {
 /// ([`used_is_title`]).
 fn title_memory() -> (usize, usize) {
     let (limit, process, own) = title_memory_parts();
-    (limit, if used_is_title() { own } else { process })
+    (limit, used_told(process, own))
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -3978,7 +3995,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         return 0;
     }
     let (title_limit, process, own) = title_memory_parts();
-    let title_used = if used_is_title() { own } else { process };
+    let title_used = used_told(process, own);
     let stats = WorkingSet {
         title_limit,
         title_used,
@@ -4012,7 +4029,13 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             title_own_mb = own >> 20,
             title_pages_mb = TITLE_PAGES.load(Ordering::Relaxed).saturating_mul(PAGE) >> 20,
             committed_since_start_mb = TITLE_COMMITTED.load(Ordering::Relaxed) >> 20,
-            reported = if used_is_title() { "title (VICTORY_XMEM_USED=title)" } else { "process" },
+            reported = if used_fixed().is_some() {
+                "fixed (VICTORY_XMEM_USED_MB)"
+            } else if used_is_title() {
+                "title (VICTORY_XMEM_USED=title)"
+            } else {
+                "process"
+            },
             "the title asks how much memory it uses"
         );
     }
