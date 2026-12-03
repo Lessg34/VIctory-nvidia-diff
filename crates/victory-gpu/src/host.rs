@@ -958,6 +958,8 @@ fn sweep() {
     crate::residency::refresh();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
+    // (Every sweep: the shared command allocators nobody took for a while.)
+    crate::allocshare::trim();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -2299,12 +2301,22 @@ const BATCH_SPARES_KEPT: usize = 512;
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// A host list's command allocator.
+enum ListAllocator {
+    /// Its own, and when it was made ([`now_ms`]): with [`allocator_trim`] a
+    /// reset now and then takes a new one, and the old one, which keeps the
+    /// most memory its list ever recorded into it, goes.
+    Own(ID3D12CommandAllocator, u64),
+    /// With `crate::allocshare`: its hold on one it shares with other lists,
+    /// from its opening until its last submission has finished; none while
+    /// it is closed and kept for later ([`HostList::park`]). With it, the
+    /// device the next one is asked of.
+    Shared(Option<crate::allocshare::Lease>, ID3D12Device),
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    /// Its command allocator and when it was made ([`now_ms`]): with
-    /// [`allocator_trim`] a reset now and then takes a new one, and the old
-    /// one, which keeps the most memory its list ever recorded into it, goes.
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    allocator: Mutex<ListAllocator>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
     /// made: the narrow barriers and the placed copies use it on every
@@ -5856,6 +5868,15 @@ impl Drop for CardRecordScratchGuard {
     }
 }
 
+/// With `crate::allocshare`: the holds of `runs` on their allocators, for
+/// [`crate::allocshare::sent`] once the lists were sent to the card.
+fn share_tickets(runs: &[&HostList]) -> Vec<crate::allocshare::Ticket> {
+    if !crate::allocshare::on() {
+        return Vec::new();
+    }
+    runs.iter().filter_map(|list| list.ticket()).collect()
+}
+
 /// A published submission ([`split_send`]), for [`sender`].
 struct Handoff {
     /// Its number among the submissions started, and its fence value.
@@ -5871,6 +5892,9 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// With `crate::allocshare`: the holds of its lists on their allocators,
+    /// told that the lists were sent ([`crate::allocshare::sent`]).
+    tickets: Vec<crate::allocshare::Ticket>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -8138,15 +8162,25 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let (allocator, list) = if crate::allocshare::on() {
+                // The list is made open on an allocator other lists recorded
+                // into before it and will after it (`crate::allocshare`).
+                let lease = crate::allocshare::take(&self.device)?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, lease.allocator(), None)?;
+                (ListAllocator::Shared(Some(lease), self.device.clone()), list)
+            } else {
+                let allocator: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                (ListAllocator::Own(allocator, now_ms()), list)
+            };
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -8177,7 +8211,7 @@ impl Host {
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             Ok(HostList {
-                allocator: Mutex::new((allocator, now_ms())),
+                allocator: Mutex::new(allocator),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
@@ -10135,6 +10169,7 @@ impl Host {
             }
             self.queue.Signal(&self.fence, h.fence)
         };
+        crate::allocshare::sent(&h.tickets);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -10755,6 +10790,7 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            let tickets = share_tickets(runs);
             let handoff = Handoff {
                 number: this_submission,
                 fence: *submitted,
@@ -10765,6 +10801,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                tickets,
             };
             let sent = Sent {
                 number: this_submission,
@@ -10832,6 +10869,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            crate::allocshare::sent(&share_tickets(runs));
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -10885,6 +10923,9 @@ impl Host {
             unsafe {
                 before_send(&self.queue);
                 self.queue.ExecuteCommandLists(group);
+                if i + 1 == groups.len() {
+                    crate::allocshare::sent(&share_tickets(runs));
+                }
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
@@ -11476,6 +11517,25 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.closed_on_its_allocator();
+    }
+
+    /// The list is closed: with `crate::allocshare` the allocator it shares
+    /// may open the next list, once this one was sent to the card
+    /// ([`HostList::ticket`]).
+    fn closed_on_its_allocator(&self) {
+        if let ListAllocator::Shared(Some(lease), _) = &*self.allocator.lock().unwrap_or_else(|e| e.into_inner()) {
+            lease.recorded();
+        }
+    }
+
+    /// With `crate::allocshare`: names the list's hold on its allocator, for
+    /// [`crate::allocshare::sent`] when the list was sent to the card.
+    fn ticket(&self) -> Option<crate::allocshare::Ticket> {
+        match &*self.allocator.lock().unwrap_or_else(|e| e.into_inner()) {
+            ListAllocator::Shared(Some(lease), _) => Some(lease.ticket()),
+            _ => None,
+        }
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -11548,6 +11608,7 @@ impl HostList {
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
         let _ = unsafe { self.list.Close() };
+        self.closed_on_its_allocator();
         false
     }
 
@@ -11608,6 +11669,47 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.reset_to(true);
+    }
+
+    /// As [`HostList::reset`], but the list is left closed and, with
+    /// `crate::allocshare`, without an allocator: for a list kept idle
+    /// (`crate::list::recycle`), which held an allocator with a list open on
+    /// it for as long as it waited, some hundreds of them. To be opened with
+    /// [`HostList::unpark`] before anything records into it. Without shared
+    /// allocators: a reset.
+    pub(crate) fn park(&self) {
+        self.reset_to(!crate::allocshare::on());
+    }
+
+    /// Opens a list that [`HostList::park`] left closed: it takes an
+    /// allocator and is reset to it. Any other list: nothing.
+    pub(crate) fn unpark(&self) {
+        {
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let ListAllocator::Shared(lease @ None, device) = &mut *allocator else {
+                return;
+            };
+            match crate::allocshare::take(device) {
+                Ok(new) => {
+                    // SAFETY: the list is closed and not executing; the
+                    // allocator has no other list open on it.
+                    if let Err(e) = unsafe { self.list.Reset(new.allocator(), None) } {
+                        fail(format_args!("{}", reset_error("list", &e)));
+                    }
+                    *lease = Some(new);
+                }
+                Err(e) => fail(format_args!("{}", reset_error("allocator", &e))),
+            }
+        }
+        // Open and empty: its run is timed from here.
+        self.meter
+            .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+    }
+
+    /// [`HostList::reset`], the list open at the end if `open`, else closed
+    /// and without an allocator ([`HostList::park`]).
+    fn reset_to(&self, open: bool) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -11685,31 +11787,68 @@ impl HostList {
         }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // Closed and without an allocator at the end ([`HostList::park`]):
+        // only a list that shares its allocator can be left so.
+        let parked = !open && matches!(&*allocator, ListAllocator::Shared(..));
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
-        if left_open {
+        if left_open && !parked {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
-            // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs; memory stack by
-            // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            if !fresh && let Err(e) = unsafe { allocator.Reset() } {
-                fail(format_args!("{}", reset_error("allocator", &e)));
-            }
-            // SAFETY: the list is not executing and its allocator is ready.
-            if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
-                fail(format_args!("{}", reset_error("list", &e)));
+            match &mut *allocator {
+                ListAllocator::Own(allocator, made) => {
+                    // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
+                    // here, where it holds nothing that runs; memory stack by
+                    // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+                    let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+                    // SAFETY: the list is not executing; a fresh allocator is new
+                    // and empty.
+                    if !fresh && let Err(e) = unsafe { allocator.Reset() } {
+                        fail(format_args!("{}", reset_error("allocator", &e)));
+                    }
+                    // SAFETY: the list is not executing and its allocator is ready.
+                    if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
+                        fail(format_args!("{}", reset_error("list", &e)));
+                    }
+                }
+                ListAllocator::Shared(lease, device) => {
+                    // What it recorded has run for the last time: its hold on
+                    // the allocator goes. (The allocator is reset when the
+                    // last list on it has let go, by the next to take it.)
+                    if let Some(old) = lease.take() {
+                        if old.recording() {
+                            // Reset as it records (left open, or never
+                            // closed): closed first, what went into it goes.
+                            // SAFETY: our list, open.
+                            let _ = unsafe { self.list.Close() };
+                            old.recorded();
+                        }
+                        drop(old);
+                    }
+                    if !parked {
+                        let new = match crate::allocshare::take(device) {
+                            Ok(new) => new,
+                            Err(e) => fail(format_args!("{}", reset_error("allocator", &e))),
+                        };
+                        // SAFETY: the list is closed and not executing; no
+                        // other list is open on the allocator.
+                        if let Err(e) = unsafe { self.list.Reset(new.allocator(), None) } {
+                            fail(format_args!("{}", reset_error("list", &e)));
+                        }
+                        *lease = Some(new);
+                    }
+                }
             }
         }
-        // The list is open and empty. One left open was begun when it was reset
-        // before (the commands of that reset are still in it); any other has
-        // lost the timestamp it was begun with.
-        if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
+        drop(allocator);
+        if parked {
+            // Closed: nothing times its run until it is opened again.
+            self.meter.store(u32::MAX, Ordering::Relaxed);
+        } else if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
+            // The list is open and empty. One left open was begun when it was reset
+            // before (the commands of that reset are still in it); any other has
+            // lost the timestamp it was begun with.
             self.meter
                 .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
         }

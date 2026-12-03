@@ -20,6 +20,8 @@ mod ahead;
 #[cfg(windows)]
 mod alias_rt;
 #[cfg(windows)]
+mod allocshare;
+#[cfg(windows)]
 mod barstat;
 #[cfg(windows)]
 mod bufcensus;

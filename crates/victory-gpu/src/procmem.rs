@@ -429,6 +429,14 @@ fn log() {
             crate::list::TRIMMED_LISTS.load(Relaxed),
             crate::bufcensus::report()
         );
+        if crate::allocshare::on() {
+            let [alive, ready, open, unsent, waiting, made, resets, gone, leases] = crate::allocshare::counts();
+            tracing::info!(
+                "shared command allocators (VICTORY_ALLOCATOR_SHARE): {alive} alive, {ready} ready for a list, {open} with a list open, 
+                 {unsent} with a list not sent yet, {waiting} waiting for their lists to run; since the start {made} made, {resets} 
+                 resets, {gone} let go, {leases} lists opened"
+            );
+        }
     }
 }
 
@@ -766,6 +774,91 @@ mod tests {
         drop(allocators);
         say("  the allocators let go", before, read());
         say("all of it", start, read());
+    }
+
+    /// What the host lists a game keeps cost, and what a frame's worth of them
+    /// costs to record and send: to be run with `VICTORY_ALLOCATOR_SHARE=1` and
+    /// without.
+    /// `cargo test -p victory-gpu --lib bench_host_lists_as_a_game_keeps_them -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement on this PC's card: run with --ignored --nocapture"]
+    fn bench_host_lists_as_a_game_keeps_them() {
+        let Some(host) = crate::host::host() else { return };
+        let read = || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let (ws, private) = process_memory();
+            let groups = host.video_memory_groups().unwrap_or_default();
+            [ws, private, groups[0][1], groups[1][1]].map(|b| (b >> 10) as i64)
+        };
+        let say = |what: &str, before: [i64; 4], after: [i64; 4]| {
+            let d: Vec<f64> = before.iter().zip(&after).map(|(b, a)| (a - b) as f64 / 1024.0).collect();
+            println!("{what}: working set {:+.1} MB, private {:+.1}, card {:+.1}, shared with the card {:+.1}", d[0], d[1], d[2], d[3]);
+        };
+        println!("allocators shared: {}", crate::allocshare::on());
+        // 200 lists a frame, recorded 25 at a time and sent; each is reset
+        // four frames after it was sent, as in the game, where it waits for
+        // the card and for the bury lag. 200 more wait to be used.
+        const FRAME: usize = 200;
+        const LATER: usize = 4 * FRAME;
+        const FRAMES: usize = 150;
+        let start = read();
+        let mut idle: Vec<crate::host::HostList> = Vec::new();
+        let mut flying: std::collections::VecDeque<crate::host::HostList> = Default::default();
+        let mut made = 0;
+        for _ in 0..FRAME {
+            if let Ok(list) = host.new_list() {
+                list.close();
+                list.park();
+                idle.push(list);
+                made += 1;
+            }
+        }
+        say(&format!("{made} host lists idle"), start, read());
+        let mut spent = std::time::Duration::ZERO;
+        for _ in 0..FRAMES {
+            for _ in 0..FRAME / 25 {
+                let began = std::time::Instant::now();
+                let mut batch = Vec::new();
+                for _ in 0..25 {
+                    let list = match idle.pop() {
+                        Some(list) => {
+                            list.unpark();
+                            list
+                        }
+                        None => {
+                            made += 1;
+                            host.new_list().expect("host list")
+                        }
+                    };
+                    batch.push(list);
+                }
+                // (All open at once, as the title's threads record.)
+                for list in &batch {
+                    for i in 0..400u32 {
+                        // SAFETY: an open list; state alone, nothing is drawn.
+                        unsafe {
+                            list.list.OMSetStencilRef(i & 255);
+                            list.list.OMSetBlendFactor(Some(&[i as f32; 4]));
+                        }
+                    }
+                    list.close();
+                }
+                host.execute(&batch.iter().collect::<Vec<_>>());
+                flying.extend(batch);
+                while flying.len() > LATER {
+                    let list = flying.pop_front().expect("a list");
+                    list.park();
+                    idle.push(list);
+                }
+                spent += began.elapsed();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        println!("{made} host lists, {:.2} ms a frame of {FRAME}", spent.as_secs_f64() * 1e3 / FRAMES as f64);
+        say("after the frames, since the start", start, read());
+        println!("slots [alive, ready, open, unsent, waiting, made, resets, gone, leases]: {:?}", crate::allocshare::counts());
+        drop((idle, flying));
+        say("the lists let go, since the start", start, read());
     }
 
     #[test]
