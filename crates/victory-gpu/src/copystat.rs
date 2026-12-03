@@ -497,9 +497,31 @@ fn name_mid(size: usize, nth: u64) {
     if NAMING_BIG.with(|n| n.replace(true)) {
         return;
     }
-    let trace = std::backtrace::Backtrace::force_capture();
-    tracing::info!(kib = size >> 10, nth, "a block of ours from 64 KiB to 1 MiB made:
-{trace}");
+    // The callers as offsets into our image (the bench's symbolize.ps1 names
+    // them from the build's .pdb): the standard backtrace finds no names for
+    // an exe copied away from its .pdb and prints "<unknown>" alone.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); 30];
+        // SAFETY: room for as many frames as asked for; skips this function and `mid`.
+        let n = unsafe { RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        let mut ours = std::ptr::null_mut();
+        // SAFETY: looks up the module holding this function, no reference taken.
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                name_mid as fn(usize, u64) as usize as *const u16,
+                &mut ours,
+            )
+        };
+        let base = ours as usize;
+        let text: Vec<String> = frames[..n.min(frames.len())].iter().map(|&f| format!("victory+{:#x}", (f as usize).wrapping_sub(base))).collect();
+        tracing::info!(kib = size >> 10, nth, "a block of ours from 64 KiB to 1 MiB made at: {}", text.join(" "));
+    }
     NAMING_BIG.with(|n| n.set(false));
 }
 
@@ -1452,6 +1474,7 @@ fn log_memory() {
         big_blocks(),
     );
     tracing::info!("memory, our own blocks from 64 KiB to 1 MiB alive, by size: {}", mid_blocks());
+    tracing::info!("memory, the storage of reset lists: {}", crate::host::list_spares_line());
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.

@@ -4567,6 +4567,206 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// Whether a list's large step storage is shared between lists
+/// (`VICTORY_LIST_SPARES=0`: each list keeps what it grew, as before).
+///
+/// A host list that has run is reset and waits idle for another recording,
+/// and its reset kept the storage of the most it ever recorded: the big
+/// passes record 8,000 to 16,000 steps in a list (896 KiB of steps, 400 KiB
+/// for the ranges already refreshed), and whichever idle list takes such a
+/// pass keeps that from then on. On the heist route 1,375 of the 2,019 host
+/// lists alive held 896 KiB of steps and 1,024 held 400 KiB of ranges:
+/// 1.6 GB of our own memory, for the two hundred lists a frame records.
+/// With the switch a list keeps at most [`STEPS_KEEP`] steps and
+/// [`RANGES_KEEP`] ranges of storage over its reset; larger storage goes to
+/// a shared stack ([`Spares`]) that the next list to grow past those takes
+/// from, so what is held follows the lists recorded at once, not every list
+/// that ever was large.
+fn list_spares() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_SPARES").is_none_or(|v| v != "0"))
+}
+
+/// The steps a list keeps room for over its reset ([`list_spares`]): 56 KiB.
+const STEPS_KEEP: usize = 1024;
+/// The ranges a list keeps room for over its reset ([`list_spares`]): the
+/// most a table of 1,024 slots takes, 25 KiB.
+const RANGES_KEEP: usize = 896;
+/// Spare storage nobody took for this long is freed ([`Spares::give`]).
+const SPARES_IDLE_MS: u64 = 4000;
+
+/// Empty storage of lists that were reset ([`list_spares`]), the last given
+/// last, each with when it was given.
+struct Spares<T>(Vec<(T, u64)>);
+
+impl<T> Spares<T> {
+    /// Takes the smallest storage that holds at least `least`, the last
+    /// given of those.
+    fn take(&mut self, least: usize, capacity: impl Fn(&T) -> usize) -> Option<T> {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, (spare, _)) in self.0.iter().enumerate() {
+            let c = capacity(spare);
+            if c >= least && best.is_none_or(|(_, b)| c <= b) {
+                best = Some((i, c));
+            }
+        }
+        best.map(|(i, _)| self.0.remove(i).0)
+    }
+
+    /// Keeps `spare`, and returns those nobody took for [`SPARES_IDLE_MS`]
+    /// (to be dropped outside the lock).
+    fn give(&mut self, spare: T, now: u64) -> Vec<(T, u64)> {
+        let old = self.0.iter().take_while(|(_, at)| now.saturating_sub(*at) > SPARES_IDLE_MS).count();
+        let gone = self.0.drain(..old).collect();
+        self.0.push((spare, now));
+        gone
+    }
+}
+
+static SPARE_STEPS: Mutex<Spares<Vec<Step>>> = Mutex::new(Spares(Vec::new()));
+static SPARE_RANGES: Mutex<Spares<Ranges>> = Mutex::new(Spares(Vec::new()));
+/// Since the start: step storage and range storage taken from the spares,
+/// and given to them ([`list_spares`]).
+pub(crate) static LIST_SPARES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`LIST_SPARES`], and the spares held now (steps, ranges), for the memory report.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn list_spares_line() -> String {
+    let steps = SPARE_STEPS.lock().unwrap_or_else(|e| e.into_inner());
+    let ranges = SPARE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let step_bytes: usize = steps.0.iter().map(|(v, _)| v.capacity() * size_of::<Step>()).sum();
+    let range_bytes: usize = ranges.0.iter().map(|(s, _)| s.capacity() * 29).sum();
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| LIST_SPARES[i].load(Ordering::Relaxed));
+    format!(
+        "{} spare step stores ({} KiB) and {} spare range stores (about {} KiB) held; since the start {a} step stores and {b} range stores taken from the spares, {c} and {d} given",
+        steps.0.len(),
+        step_bytes >> 10,
+        ranges.0.len(),
+        range_bytes >> 10
+    )
+}
+
+/// The steps of a list, in order. As a `Vec`, but for its growth past
+/// [`STEPS_KEEP`] and its reset ([`list_spares`]).
+#[derive(Default)]
+struct Steps(Vec<Step>);
+
+impl std::ops::Deref for Steps {
+    type Target = Vec<Step>;
+    fn deref(&self) -> &Vec<Step> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Steps {
+    fn deref_mut(&mut self) -> &mut Vec<Step> {
+        &mut self.0
+    }
+}
+
+
+impl<'a> IntoIterator for &'a Steps {
+    type Item = &'a Step;
+    type IntoIter = std::slice::Iter<'a, Step>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+impl Steps {
+    #[inline]
+    fn push(&mut self, step: Step) {
+        if self.0.len() == self.0.capacity() && self.0.len() >= STEPS_KEEP {
+            self.grow();
+        }
+        self.0.push(step);
+    }
+
+    fn extend(&mut self, steps: impl IntoIterator<Item = Step>) {
+        for step in steps {
+            self.push(step);
+        }
+    }
+
+    /// Full, and past what a list keeps: moves the steps into spare storage
+    /// twice as large if there is some (the `Vec` grows by itself if not).
+    #[cold]
+    fn grow(&mut self) {
+        if !list_spares() {
+            return;
+        }
+        let taken = SPARE_STEPS.lock().unwrap_or_else(|e| e.into_inner()).take(self.0.capacity() * 2, Vec::capacity);
+        let Some(mut larger) = taken else { return };
+        LIST_SPARES[0].fetch_add(1, Ordering::Relaxed);
+        larger.append(&mut self.0);
+        let smaller = std::mem::replace(&mut self.0, larger);
+        give_steps(smaller);
+    }
+
+    /// Empties the steps; storage past [`STEPS_KEEP`] goes to the spares.
+    fn release(&mut self) {
+        self.0.clear();
+        if list_spares() && self.0.capacity() > STEPS_KEEP {
+            give_steps(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+/// Empty step storage for the next list that grows ([`Steps::grow`]).
+fn give_steps(spare: Vec<Step>) {
+    if spare.capacity() <= STEPS_KEEP {
+        return;
+    }
+    LIST_SPARES[2].fetch_add(1, Ordering::Relaxed);
+    let gone = SPARE_STEPS.lock().unwrap_or_else(|e| e.into_inner()).give(spare, now_ms());
+    drop(gone);
+}
+
+/// Ranges of buffer copies a list has dealt with (host copy, address, bytes).
+type Ranges = std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>;
+
+/// `ranges.insert(key)`, but for the growth of a table past
+/// [`RANGES_KEEP`]: into a spare table twice as large if there is one
+/// ([`list_spares`]).
+#[inline]
+fn ranges_insert(ranges: &mut Ranges, key: (usize, usize, usize)) -> bool {
+    if ranges.len() == ranges.capacity() && ranges.len() >= RANGES_KEEP {
+        ranges_grow(ranges);
+    }
+    ranges.insert(key)
+}
+
+#[cold]
+fn ranges_grow(ranges: &mut Ranges) {
+    if !list_spares() {
+        return;
+    }
+    let taken = SPARE_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take(ranges.capacity() * 2, Ranges::capacity);
+    let Some(mut larger) = taken else { return };
+    LIST_SPARES[1].fetch_add(1, Ordering::Relaxed);
+    larger.extend(ranges.drain());
+    let smaller = std::mem::replace(ranges, larger);
+    give_ranges(smaller);
+}
+
+/// Empties the ranges of a list that is reset; a table past [`RANGES_KEEP`]
+/// goes to the spares.
+fn ranges_release(ranges: &mut Ranges) {
+    ranges.clear();
+    if list_spares() && ranges.capacity() > RANGES_KEEP {
+        give_ranges(std::mem::take(ranges));
+    }
+}
+
+/// An empty table for the next list whose ranges grow ([`ranges_grow`]).
+fn give_ranges(spare: Ranges) {
+    if spare.capacity() <= RANGES_KEEP {
+        return;
+    }
+    LIST_SPARES[3].fetch_add(1, Ordering::Relaxed);
+    let gone = SPARE_RANGES.lock().unwrap_or_else(|e| e.into_inner()).give(spare, now_ms());
+    drop(gone);
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -4574,7 +4774,7 @@ enum Step {
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
-    copies: Vec<Step>,
+    copies: Steps,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -4600,11 +4800,11 @@ struct Deferred {
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    refreshed: Ranges,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
-    gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    gpu_written: Ranges,
     /// Ranges declared written by shaders since the open batched clamp
     /// ([`HostList::batch_opened`]).
     batch_writes: Option<crate::indirect::batch::WriteLog>,
@@ -4685,14 +4885,14 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        self.copies.clear();
+        self.copies.release();
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
-        self.refreshed.clear();
-        self.gpu_written.clear();
+        ranges_release(&mut self.refreshed);
+        ranges_release(&mut self.gpu_written);
         self.filled.clear();
         self.constants.clear();
         self.batch_writes = None;
@@ -6199,7 +6399,7 @@ fn pending_refresh_spans(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shado
     // if the last writer lands, `stale_of` finds no writes left to resolve.
     let mut places: ByCopy<usize> = ByCopy::default();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().copies.iter() {
             let Step::Refresh(shadow, address, len) = step else { continue };
             if !shadow.writes_pending() {
                 continue;
@@ -7629,7 +7829,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut scratch = SPARE_DECLARED.take().unwrap_or_default();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().copies.iter() {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if !scratch.seen.insert((key, *address, *len)) {
@@ -12333,7 +12533,7 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        if ranges_insert(&mut deferred.refreshed, key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
@@ -12356,7 +12556,7 @@ impl HostList {
             log.note(address as u64, len as u64);
         }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
+        if ranges_insert(&mut deferred.gpu_written, key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
     }
@@ -13983,7 +14183,7 @@ impl Batch {
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
-            for step in &list.deferred().copies {
+            for step in list.deferred().copies.iter() {
                 let Step::Refresh(shadow, address, len) = step else {
                     continue;
                 };
@@ -14124,7 +14324,7 @@ impl Batch {
             if parts.contains(&n) {
                 self.touches.push(Touch::Part);
             }
-            for step in &list.deferred().copies {
+            for step in list.deferred().copies.iter() {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
@@ -20703,3 +20903,71 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
+
+#[cfg(test)]
+mod list_spares_tests {
+    use super::*;
+
+    #[test]
+    fn spares_give_the_smallest_storage_large_enough_and_let_go_of_the_idle() {
+        let mut spares: Spares<Vec<u8>> = Spares(Vec::new());
+        assert!(spares.give(Vec::with_capacity(4096), 0).is_empty());
+        assert!(spares.give(Vec::with_capacity(16384), 10).is_empty());
+        assert!(spares.give(Vec::with_capacity(8192), 20).is_empty());
+        assert_eq!(spares.take(5000, Vec::capacity).map(|v| v.capacity()), Some(8192));
+        assert!(spares.take(20000, Vec::capacity).is_none());
+        // The one given at 0 was not taken for longer than the spares wait.
+        let gone = spares.give(Vec::with_capacity(2048), SPARES_IDLE_MS + 5);
+        assert_eq!(gone.iter().map(|(v, _)| v.capacity()).collect::<Vec<_>>(), [4096]);
+        assert_eq!(spares.0.iter().map(|(v, _)| v.capacity()).collect::<Vec<_>>(), [16384, 2048]);
+    }
+
+    #[test]
+    fn a_reset_list_keeps_small_step_storage_and_gives_large_storage_to_the_next_that_grows() {
+        let mut small = Steps::default();
+        for i in 0..10 {
+            small.push(Step::Copy(i, 0, 0));
+        }
+        let kept = small.capacity();
+        small.release();
+        assert_eq!((small.len(), small.capacity()), (0, kept));
+
+        let mut large = Steps::default();
+        for i in 0..STEPS_KEEP * 3 {
+            large.push(Step::Copy(i, 0, 0));
+        }
+        let given = LIST_SPARES[2].load(Ordering::Relaxed);
+        large.release();
+        assert!(large.is_empty() && large.capacity() <= STEPS_KEEP, "kept {} steps of storage", large.capacity());
+        assert!(LIST_SPARES[2].load(Ordering::Relaxed) > given);
+
+        let taken = LIST_SPARES[0].load(Ordering::Relaxed);
+        let mut next = Steps::default();
+        next.extend((0..STEPS_KEEP * 3).map(|i| Step::Copy(i, 1, 2)));
+        assert!(LIST_SPARES[0].load(Ordering::Relaxed) > taken);
+        assert_eq!(next.len(), STEPS_KEEP * 3);
+        for (i, step) in next.iter().enumerate() {
+            assert!(matches!(step, Step::Copy(at, 1, 2) if *at == i), "step {i} moved");
+        }
+    }
+
+    #[test]
+    fn a_reset_list_gives_a_large_table_of_ranges_to_the_next_that_grows() {
+        let mut ranges = Ranges::default();
+        for i in 0..RANGES_KEEP * 5 {
+            assert!(ranges_insert(&mut ranges, (1, i, 8)));
+        }
+        assert!(!ranges_insert(&mut ranges, (1, 7, 8)));
+        ranges_release(&mut ranges);
+        assert!(ranges.is_empty() && ranges.capacity() <= RANGES_KEEP, "kept room for {}", ranges.capacity());
+
+        let taken = LIST_SPARES[1].load(Ordering::Relaxed);
+        let mut next = Ranges::default();
+        for i in 0..RANGES_KEEP * 5 {
+            assert!(ranges_insert(&mut next, (2, i, 8)));
+        }
+        assert!(LIST_SPARES[1].load(Ordering::Relaxed) > taken);
+        assert_eq!(next.len(), RANGES_KEEP * 5);
+        assert!((0..RANGES_KEEP * 5).all(|i| next.contains(&(2, i, 8))));
+    }
+}
