@@ -667,6 +667,21 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
+/// Counts a draw or dispatch left out on purpose that did not ask for its
+/// pipeline (a stage of the ray-tracing structure builder while that is
+/// off), for [`take_left_out`].
+#[cfg(windows)]
+pub(crate) fn note_left_out() {
+    make::note_left_out();
+}
+
+/// Whether the title's pipeline `this` is left out on purpose: its draws are
+/// dropped by choice, not for a shader that cannot be made.
+#[cfg(windows)]
+pub(crate) fn left_out_on_purpose(this: This) -> bool {
+    !this.is_null() && make::is_left_out(&pipeline(this).host)
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

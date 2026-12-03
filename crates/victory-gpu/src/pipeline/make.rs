@@ -632,6 +632,18 @@ pub(crate) fn take_left_out() -> u64 {
     LEFT_OUT.swap(0, Ordering::Relaxed)
 }
 
+/// Counts in [`LEFT_OUT`] a draw or dispatch left out on purpose before it
+/// asked for its pipeline (a stage of the ray-tracing structure builder
+/// while that is off).
+pub(crate) fn note_left_out() {
+    LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether `p` is left out on purpose ([`left_out`]).
+pub(crate) fn is_left_out(p: &Pending) -> bool {
+    p.left_out.is_some()
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)

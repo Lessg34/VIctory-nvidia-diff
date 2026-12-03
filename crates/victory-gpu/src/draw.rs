@@ -1167,6 +1167,29 @@ pub(crate) fn take_idle_reclaim_request() -> bool {
 }
 
 #[cfg(test)]
+mod dropped_count_tests {
+    use super::{DROPPED, count_dropped, dropped_unmeant};
+    use std::sync::atomic::Ordering;
+
+    /// The panel's note counts the drops nobody chose: a draw left out on
+    /// purpose is a dropped draw on the frame line and none in the note.
+    /// (Other tests may drop draws meanwhile: only this test's own are
+    /// asked for, as lower bounds, and the two counters against each other.)
+    #[test]
+    fn draws_left_out_on_purpose_are_not_in_the_panels_note() {
+        let (all, unmeant) = (DROPPED.load(Ordering::Relaxed), dropped_unmeant());
+        for _ in 0..1000 {
+            count_dropped(true);
+        }
+        count_dropped(false);
+        let (all_now, unmeant_now) = (DROPPED.load(Ordering::Relaxed), dropped_unmeant());
+        assert!(all_now - all >= 1001);
+        assert!(unmeant_now - unmeant >= 1);
+        assert!((all_now - all) - (unmeant_now - unmeant) >= 1000);
+    }
+}
+
+#[cfg(test)]
 mod idle_reclaim_tests {
     use super::idle_reclaim_due;
 
@@ -1648,6 +1671,27 @@ pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// Of [`DROPPED`], since the start, the draws and dispatches nobody chose to
+/// drop (a pipeline still being made or refused, a bind that failed): what
+/// the panel's note tells the player. Never taken back, so the panel reads
+/// it as it is.
+static DROPPED_UNMEANT: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a draw or dispatch dropped. `meant`: dropped on purpose (its
+/// pipeline is left out, or it is a stage of the ray-tracing structure
+/// builder while that is off).
+fn count_dropped(meant: bool) {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    if !meant {
+        DROPPED_UNMEANT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The draws and dispatches dropped since the start that nobody chose to
+/// drop ([`DROPPED_UNMEANT`]).
+pub(crate) fn dropped_unmeant() -> u64 {
+    DROPPED_UNMEANT.load(Ordering::Relaxed)
+}
 
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -5059,13 +5103,14 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(true);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(true);
+            crate::pipeline::note_left_out();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -5078,7 +5123,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out_on_purpose(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5094,7 +5139,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(false);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5843,7 +5888,7 @@ impl State {
         };
         if !ran {
             list.taint_queries();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out_on_purpose(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6597,7 +6642,7 @@ impl State {
         }
         if !ran {
             list.taint_queries();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out_on_purpose(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6777,7 +6822,7 @@ impl State {
         }
         if !ran {
             list.taint_queries();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out_on_purpose(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7017,6 +7062,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::note_left_out();
             return false;
         }
         const DRAW: u32 = 0;

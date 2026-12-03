@@ -221,7 +221,10 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            // Not the draws left out on purpose (ray-tracing passes without
+            // the structure builder, 2,500 a frame in play and none of them
+            // seen): the note is about shaders that cannot be made.
+            crate::draw::dropped_unmeant(),
             recording,
             crate::draw::drawn(),
         ])
