@@ -163,6 +163,8 @@ pub fn port_constants_on() -> bool {
 mod port_cbv;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod lazycommit;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -335,6 +337,10 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+pub use lazycommit::{
+    lazy_commit_asked, lazy_commit_wanted, title_memory_lazy, title_memory_lazy_block, title_memory_lazy_commit, title_memory_lazy_owed,
+};
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection, title_memory_write_combined,

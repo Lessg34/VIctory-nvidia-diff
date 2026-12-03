@@ -1379,6 +1379,33 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
     )
 }
 
+/// The title's `WriteFile` while its big blocks are committed at the first touch of each piece
+/// (`VICTORY_LAZY_COMMIT_MB`, `victory_gpu`'s `lazycommit`): the kernel reads the buffer
+/// itself, and refuses one with a piece nothing has touched yet, which holds the zeros the
+/// title may mean to write (the rest of a buffer it filled a part of). Committed first, then.
+/// Not bound without the switch: the title's call goes to the host as it did.
+extern "system" fn lazy_write_file(
+    file: *mut c_void,
+    buffer: *const u8,
+    len: u32,
+    written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    victory_gpu::title_memory_lazy_commit(buffer as usize, len as usize);
+    host!("kernel32.dll", "WriteFile": extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32)(
+        file, buffer, len, written, overlapped,
+    )
+}
+
+/// `fwrite`, as [`lazy_write_file`]: the host CRT hands a large request to the kernel as it
+/// is.
+extern "C" fn lazy_fwrite(buffer: *const u8, size: usize, count: usize, stream: File) -> usize {
+    victory_gpu::title_memory_lazy_commit(buffer as usize, size.saturating_mul(count));
+    host!("ucrtbase.dll", "fwrite": extern "C" fn(*const u8, usize, usize, File) -> usize)(
+        buffer, size, count, stream,
+    )
+}
+
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
     match narrow(path) {
         Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
@@ -1596,7 +1623,20 @@ pub(crate) fn module() -> HleModule {
                 name: FIOPEN_WIDE,
                 address: fiopen_wide as *const () as usize,
             },
-        ],
+        ]
+        .into_iter()
+        // (`VICTORY_LAZY_COMMIT_MB`) Only while the title's big blocks are committed at the
+        // first touch of each piece: its writes to files, whose buffers the kernel reads.
+        .chain(
+            victory_gpu::lazy_commit_asked()
+                .then_some([
+                    HleExport { name: "WriteFile", address: lazy_write_file as *const () as usize },
+                    HleExport { name: "fwrite", address: lazy_fwrite as *const () as usize },
+                ])
+                .into_iter()
+                .flatten(),
+        )
+        .collect(),
     }
 }
 

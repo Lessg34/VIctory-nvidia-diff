@@ -464,6 +464,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    // (`VICTORY_LAZY_COMMIT_MB`) Committed by name, in a block that is committed at the first
+    // touch of each piece: noted there too, before the host's own commit below.
+    if !base.is_null() && kind & MEM_COMMIT != 0 {
+        victory_gpu::title_memory_lazy_commit(base as usize, size);
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -551,13 +556,24 @@ pub extern "system" fn XMemVirtualAlloc(
             )
         }
     };
-    let mut at = if constrained && refuse_for_test(size) { std::ptr::null_mut() } else { allocate(kind) };
+    // (`VICTORY_LAZY_COMMIT_MB`) A big block the title commits whole is reserved, with its write
+    // watch, and each piece of it committed at its first touch (`victory_gpu`'s `lazycommit`):
+    // what the title never touches is commit the PC need not find. To the title it is
+    // committed, as it asked (`TITLE_COMMITTED` and all that follows are as they were).
+    let lazy = constrained
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_WRITE_WATCH != 0
+        && kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER) == 0
+        && protect == PAGE_READWRITE
+        && victory_gpu::lazy_commit_wanted(size, asked & 0x400 != 0);
+    let host_kind = if lazy { kind & !MEM_COMMIT } else { kind };
+    let mut at = if constrained && refuse_for_test(size) { std::ptr::null_mut() } else { allocate(host_kind) };
     if at.is_null() && constrained {
         let error = std::io::Error::last_os_error();
         let (gap, runs) = largest_free_gap(lowest, highest);
         let spare = release_title_spare();
         if spare {
-            at = allocate(kind);
+            at = allocate(host_kind);
         }
         tracing::warn!(
             size,
@@ -570,6 +586,13 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc: no room at first in the title's window"
         );
+    }
+    if !at.is_null() && lazy && !victory_gpu::title_memory_lazy(at as usize, size, protect) {
+        // (No room in its list, and the PC without the commit for all of it: refused, as the
+        // title's commit would have been.)
+        // SAFETY: the reservation made just above, which no one has been given.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+        at = std::ptr::null_mut();
     }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
@@ -3931,7 +3954,10 @@ fn title_memory_parts() -> (usize, usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    let process = counters.PagefileUsage;
+    // (`VICTORY_LAZY_COMMIT_MB`) With what the title's blocks hold of pieces not committed
+    // yet: the figure the title is told is the one it was told before, when they were
+    // committed whole (it sizes what it streams from it, once, before its world).
+    let process = counters.PagefileUsage + victory_gpu::title_memory_lazy_owed();
     let own = title_own_use(TITLE_PAGES.load(Ordering::Relaxed), TITLE_COMMITTED.load(Ordering::Relaxed), process);
     (limit, process, own)
 }
@@ -4138,12 +4164,75 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
 /// ([`soft_views`]): such a view at the address is a view to the title, not
-/// the placeholder the host has.
+/// the placeholder the host has. And while its big blocks are committed at
+/// the first touch of each piece ([`lazy_answer`]).
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
     use windows_sys::Win32::System::Memory::VirtualQuery;
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
-    unsafe { VirtualQuery(address, out, size) }
+    let written = unsafe { VirtualQuery(address, out, size) };
+    lazy_answer(address as usize, out, written);
+    written
+}
+
+/// The title's own `VirtualQueryEx` (of its own process: it has a handle of no other), while
+/// its big blocks are committed at the first touch of each piece ([`lazy_answer`]).
+extern "system" fn title_virtual_query_ex(
+    process: HANDLE,
+    address: *const c_void,
+    out: *mut MEMORY_BASIC_INFORMATION,
+    size: usize,
+) -> usize {
+    // SAFETY: the title's own arguments.
+    let written = unsafe { VirtualQueryEx(process, address, out, size) };
+    lazy_answer(address as usize, out, written);
+    written
+}
+
+/// What the title is told of a page of a block of its own that is committed at the first touch
+/// of each piece (`VICTORY_LAZY_COMMIT_MB`, `victory_gpu`'s `lazycommit`), in place of the
+/// host's answer in `out` (`written` bytes of it): committed as the title asked, all of the
+/// block from that page on, as it was when the block was committed whole. The host says
+/// "reserved" of the pieces nothing has touched yet, and ends its runs at each of them.
+fn lazy_answer(address: usize, out: *mut MEMORY_BASIC_INFORMATION, written: usize) {
+    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+    if out.is_null() || written < size_of::<MEMORY_BASIC_INFORMATION>() {
+        return;
+    }
+    let Some((start, end, protect)) = victory_gpu::title_memory_lazy_block(address) else {
+        return;
+    };
+    let page = address & !0xfff;
+    let told = MEMORY_BASIC_INFORMATION {
+        BaseAddress: page as *mut c_void,
+        AllocationBase: start as *mut c_void,
+        AllocationProtect: protect,
+        RegionSize: end - page,
+        State: MEM_COMMIT,
+        Protect: protect,
+        Type: MEM_PRIVATE,
+        // SAFETY: the host just filled it (the partition, which stays).
+        ..unsafe { out.read_unaligned() }
+    };
+    // SAFETY: the title's own structure, of this size.
+    unsafe { out.write_unaligned(told) };
+}
+
+/// The title's own `GetLogicalProcessorInformation`, while its big blocks are committed at the
+/// first touch of each piece (`VICTORY_LAZY_COMMIT_MB`): the kernel fills the buffer itself,
+/// and refuses one in a piece nothing has touched yet where a write of the title's would
+/// commit it. Committed first, then.
+extern "system" fn title_logical_processors(
+    buffer: *mut windows_sys::Win32::System::SystemInformation::SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    length: *mut u32,
+) -> BOOL {
+    if !buffer.is_null() && !length.is_null() {
+        // SAFETY: the title's own count of the bytes its buffer holds.
+        let len = unsafe { length.read_unaligned() } as usize;
+        victory_gpu::title_memory_lazy_commit(buffer as usize, len);
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLogicalProcessorInformation(buffer, length) }
 }
 
 /// The title's own `VirtualProtect`, as [`title_virtual_query`]. A heap opened on the pages
@@ -4153,6 +4242,9 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
     victory_gpu::title_memory_freeing(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
+    // (`VICTORY_LAZY_COMMIT_MB`) A protection is its pages': what is committed only at its
+    // first touch there is committed first, or Windows refuses the change.
+    victory_gpu::title_memory_lazy_commit(address as usize, size);
     // The console's GPU bits are no host CPU protection: forward the CPU part
     // only (Windows refuses a value with them, and then the GPU change was
     // never noted). A change with GPU bits alone leaves the CPU's as it is.
@@ -4322,6 +4414,15 @@ pub(crate) fn module() -> HleModule {
     // opened on title pages must let go before the title protects them
     // (VICTORY_INPLACE / VICTORY_INPLACE_VIEW runs).
     let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
+    // (`VICTORY_LAZY_COMMIT_MB`, asked of the environment for the same reason.) While the
+    // title's big blocks are committed at the first touch of each piece: its questions about
+    // its memory, and the one call of this module's libraries that has the kernel fill a
+    // buffer of the title's. Without the switch they go to the host as they did.
+    let lazy = victory_gpu::lazy_commit_asked();
+    let lazy_asks = [
+        crate::HleExport { name: "VirtualQueryEx", address: title_virtual_query_ex as *const () as usize },
+        crate::HleExport { name: "GetLogicalProcessorInformation", address: title_logical_processors as *const () as usize },
+    ];
     HleModule {
         name: "xmem",
         dlls: &[
@@ -4338,7 +4439,8 @@ pub(crate) fn module() -> HleModule {
             crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
         ]
         .into_iter()
-        .chain(soft.then_some(asks).into_iter().flatten())
+        .chain((soft || lazy).then_some(asks).into_iter().flatten())
+        .chain(lazy.then_some(lazy_asks).into_iter().flatten())
         .chain([
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),

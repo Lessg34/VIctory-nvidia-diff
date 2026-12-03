@@ -3437,8 +3437,12 @@ fn is_view(start: usize, end: usize) -> bool {
             return true;
         }
         // Committed memory that is no view (the title's heaps, ours), or
-        // the answer as it was before.
-        if info.State == MEM_COMMIT || !holes {
+        // the answer as it was before. A heap of the title's that is
+        // committed at its first touch is such memory where it is only
+        // reserved yet (`crate::lazycommit`): taken for a hole, its copy
+        // was guarded like a view's, which Windows refuses there, and the
+        // title's first write to it went unseen.
+        if info.State == MEM_COMMIT || !holes || crate::lazycommit::holds(at) {
             return false;
         }
         // A hole (a placeholder, or free): on to what follows it.
@@ -3805,7 +3809,9 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    // The kernel's write does not fault into the handler.
+    // The kernel's write does not fault into the handler: what is committed
+    // at its first touch is committed now (`crate::lazycommit`).
+    crate::lazycommit::commit(at, len, crate::lazycommit::Ahead::Call);
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
@@ -4326,6 +4332,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::lazycommit::freed(at, len);
     crate::trim::title_freed(at, len);
     let ro_len = if len != 0 {
         len
@@ -4573,6 +4580,15 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // A piece of a title block that is committed at its first touch
+        // (`crate::lazycommit`): committed now, and the access is made
+        // again (any access, the title's or ours).
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::lazycommit::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Memory the runtime mapped lazily: mapped now, and the access is
         // made again (any access, the title's or ours).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS

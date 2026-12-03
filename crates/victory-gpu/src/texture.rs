@@ -2980,6 +2980,11 @@ fn by_views() -> bool {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // A block of the title's that is committed at the first touch of each
+    // piece (`crate::lazycommit`) is committed as far as the title goes.
+    if crate::lazycommit::covers(at as usize, len) {
+        return true;
+    }
     if crate::watch::soft().is_some() {
         // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`)
         // are committed as far as the title goes, and stay as they are;
@@ -3135,6 +3140,11 @@ pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Re
     if at == 0 || len == 0 || crate::inplace::shown_bytes(at, len).is_some() {
         return false;
     }
+    // (Reserved to Windows and the title's all the same: a block committed
+    // at the first touch of each piece, `crate::lazycommit`.)
+    if crate::lazycommit::overlaps(at, len) {
+        return false;
+    }
     let mut cursor = at;
     // Skip highly fragmented candidates instead of walking without a bound
     // on the submitting thread. Any uncertain region keeps the host copy.
@@ -3203,6 +3213,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         && let Some(there) = crate::inplace::shown_bytes(start, len)
     {
         return there;
+    }
+    // (All of it, in a block of the title's that is committed at the first
+    // touch of each piece, `crate::lazycommit`: none of it is away.)
+    if crate::lazycommit::covers(start, len) {
+        return len as u64;
     }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;

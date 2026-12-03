@@ -978,6 +978,14 @@ fn memory_now(video: Option<[u64; 4]>) {
         shared >> 20,
         breakdown
     );
+    // (`VICTORY_LAZY_COMMIT_MB`) Every ten seconds, a line of its own: how
+    // much of the title's blocks is committed, and by what.
+    static TICKS: AtomicU32 = AtomicU32::new(0);
+    if TICKS.fetch_add(1, Ordering::Relaxed) % 10 == 9
+        && let Some(line) = crate::lazycommit::line()
+    {
+        tracing::info!("{line}");
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -14829,7 +14837,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     if title_dst {
         // The kernel writes the destination: it must not be guarded, and it
-        // must be a mapping of the host's.
+        // must be a mapping of the host's, committed (`crate::lazycommit`).
+        crate::lazycommit::commit(dst as usize, len, crate::lazycommit::Ahead::Write);
         crate::watch::materialize(dst as usize, len);
         crate::watch::writing(dst as usize, len);
     }
@@ -15036,6 +15045,50 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 
 /// [`read`] of memory the host has mapped, or has not.
 fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // What the title has and is committed only at its first touch
+    // (`crate::lazycommit`) reads as the zeros it holds where nothing has
+    // touched it yet, as it did when it was committed whole, and no page is
+    // made for it: the kernel's read would call it missing (the texture
+    // polls ask with a one-byte read whether a page is there), and a copy
+    // that takes the fault would commit all it reads.
+    if crate::lazycommit::overlaps(src as usize, len) {
+        return crate::lazycommit::runs(src as usize, len, |at, n, there| {
+            let to = dst.wrapping_add(at - src as usize);
+            if there { read_committed(at as *const u8, to, n) } else { zeros(to, n) }
+        });
+    }
+    read_committed(src, dst, len)
+}
+
+/// Zeros at `to`, of any length; false if a page of the destination is not
+/// there (it may be title memory, as in [`zero`]).
+fn zeros(to: *mut u8, n: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+    let mut done = 0;
+    while done < n {
+        let piece = (n - done).min(ZEROS.len());
+        let at = to.wrapping_add(done);
+        let ok = if crate::safecopy::on() {
+            // SAFETY: a destination that is not there fails the copy.
+            unsafe { crate::safecopy::copy(at, ZEROS.as_ptr(), piece) }
+        } else {
+            let mut written = 0;
+            // SAFETY: the kernel checks the destination.
+            unsafe { WriteProcessMemory(GetCurrentProcess(), at.cast(), ZEROS.as_ptr().cast(), piece, &mut written) != 0 }
+        };
+        if !ok {
+            return false;
+        }
+        done += piece;
+    }
+    true
+}
+
+/// [`read_plain`] of memory that is committed, or that the host does not
+/// have at all.
+fn read_committed(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
@@ -15079,6 +15132,10 @@ fn direct_writes() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (A page the title has, committed at its first touch and not touched
+    // yet, is no page "not mapped": the kernel would leave it alone and
+    // what the shader wrote would be lost.)
+    crate::lazycommit::commit(dst as usize, len, crate::lazycommit::Ahead::Write);
     crate::watch::materialize(dst as usize, len);
     let direct = direct_writes();
     let since = crate::watch::changes();

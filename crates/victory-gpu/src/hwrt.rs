@@ -423,10 +423,14 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
         let mut mbi = MemBasicInfo::default();
         // SAFETY: plain VirtualQuery on a process VA.
         let got = unsafe { VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
-        if got == 0 || mbi.state != MEM_COMMIT {
+        if got == 0 {
             break;
         }
-        if (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
+        // (A block of the title's that is committed at the first touch of
+        // each piece, `crate::lazycommit`, can be read where it is only
+        // reserved yet: the read commits the piece, zeros.)
+        let lazy = mbi.state != MEM_COMMIT && crate::lazycommit::holds(cur as usize);
+        if !lazy && (mbi.state != MEM_COMMIT || (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0) {
             break;
         }
         let next = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
