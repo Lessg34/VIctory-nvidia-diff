@@ -4600,13 +4600,16 @@ const SPARES_IDLE_MS: u64 = 4000;
 struct Spares<T>(Vec<(T, u64)>);
 
 impl<T> Spares<T> {
-    /// Takes the smallest storage that holds at least `least`, the last
-    /// given of those.
+    /// Takes the largest storage, the last given of those, if it holds at
+    /// least `least`. The largest and not the nearest fit: a list that grows
+    /// past what it keeps then moves once, where taking the next size up
+    /// moved a list of 12,000 steps four times a frame, and what the spares
+    /// hold stays the lists recorded at once times the largest.
     fn take(&mut self, least: usize, capacity: impl Fn(&T) -> usize) -> Option<T> {
         let mut best: Option<(usize, usize)> = None;
         for (i, (spare, _)) in self.0.iter().enumerate() {
             let c = capacity(spare);
-            if c >= least && best.is_none_or(|(_, b)| c <= b) {
+            if c >= least && best.is_none_or(|(_, b)| c >= b) {
                 best = Some((i, c));
             }
         }
@@ -20909,17 +20912,18 @@ mod list_spares_tests {
     use super::*;
 
     #[test]
-    fn spares_give_the_smallest_storage_large_enough_and_let_go_of_the_idle() {
+    fn spares_give_the_largest_storage_and_let_go_of_the_idle() {
         let mut spares: Spares<Vec<u8>> = Spares(Vec::new());
         assert!(spares.give(Vec::with_capacity(4096), 0).is_empty());
         assert!(spares.give(Vec::with_capacity(16384), 10).is_empty());
         assert!(spares.give(Vec::with_capacity(8192), 20).is_empty());
-        assert_eq!(spares.take(5000, Vec::capacity).map(|v| v.capacity()), Some(8192));
-        assert!(spares.take(20000, Vec::capacity).is_none());
+        assert_eq!(spares.take(5000, Vec::capacity).map(|v| v.capacity()), Some(16384));
+        assert!(spares.take(9000, Vec::capacity).is_none());
+        assert!(spares.give(Vec::with_capacity(16384), 30).is_empty());
         // The one given at 0 was not taken for longer than the spares wait.
         let gone = spares.give(Vec::with_capacity(2048), SPARES_IDLE_MS + 5);
         assert_eq!(gone.iter().map(|(v, _)| v.capacity()).collect::<Vec<_>>(), [4096]);
-        assert_eq!(spares.0.iter().map(|(v, _)| v.capacity()).collect::<Vec<_>>(), [16384, 2048]);
+        assert_eq!(spares.0.iter().map(|(v, _)| v.capacity()).collect::<Vec<_>>(), [8192, 16384, 2048]);
     }
 
     #[test]
