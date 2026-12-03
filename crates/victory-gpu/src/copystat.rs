@@ -460,6 +460,63 @@ fn own(size: usize, made: bool) {
         own[class].fetch_sub(size as u64, Relaxed);
         own[4 + class].fetch_sub(1, Relaxed);
     }
+    mid(size, made);
+}
+
+/// Our own blocks from 64 KiB to 1 MiB alive now, counted by their size in
+/// steps of 16 KiB (the index is the size in such steps), and how many of
+/// each step were ever made. [`OWN`] says that class holds most of our bytes
+/// (run hd-census, 2026-12-03: 1,612 MB in 4,084 blocks, against 214 MB in
+/// the 1.3 million blocks under 4 KiB) and not what they are: a block's
+/// exact size and the code that made it name it ([`name_mid`]).
+static MID: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static MID_MADE: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Counts a block in [`MID`] when it is made or released, and logs where the
+/// 1st, 200th and 2,000th block of each step is made.
+fn mid(size: usize, made: bool) {
+    if !(0x1_0000..0x10_0000).contains(&size) {
+        return;
+    }
+    let step = size >> 14;
+    if made {
+        MID[step].fetch_add(1, Relaxed);
+        let nth = MID_MADE[step].fetch_add(1, Relaxed) + 1;
+        if matches!(nth, 1 | 200 | 2000) {
+            name_mid(size, nth);
+        }
+    } else {
+        // A block made before the counters' first look leaves a step below
+        // zero for a moment: the count wraps and comes back.
+        MID[step].fetch_sub(1, Relaxed);
+    }
+}
+
+/// Logs where a block of ours of `size` bytes is made (see [`mid`]).
+fn name_mid(size: usize, nth: u64) {
+    if NAMING_BIG.with(|n| n.replace(true)) {
+        return;
+    }
+    let trace = std::backtrace::Backtrace::force_capture();
+    tracing::info!(kib = size >> 10, nth, "a block of ours from 64 KiB to 1 MiB made:
+{trace}");
+    NAMING_BIG.with(|n| n.set(false));
+}
+
+/// The steps of [`MID`] that hold the most bytes now: size in KiB, blocks,
+/// MB, and how many were ever made.
+fn mid_blocks() -> String {
+    let mut steps: Vec<(usize, u64, u64)> = (4..64)
+        .map(|step| (step, MID[step].load(Relaxed), MID_MADE[step].load(Relaxed)))
+        .filter(|&(_, alive, _)| alive != 0 && alive < 1 << 40)
+        .collect();
+    steps.sort_unstable_by_key(|&(step, alive, _)| std::cmp::Reverse(step as u64 * alive));
+    let text: Vec<String> = steps
+        .iter()
+        .take(14)
+        .map(|&(step, alive, made)| format!("{}-{} KiB x{alive} = {} MB ({made} made)", step * 16, step * 16 + 16, (step as u64 * 16 * alive) >> 10))
+        .collect();
+    if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
 /// Our own blocks of [`BIG`] bytes and more alive now: where each is (0:
@@ -1394,6 +1451,7 @@ fn log_memory() {
         mb(kept[6]),
         big_blocks(),
     );
+    tracing::info!("memory, our own blocks from 64 KiB to 1 MiB alive, by size: {}", mid_blocks());
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
