@@ -896,6 +896,33 @@ fn idle_reclaim() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SHOTS=<folder>` (and `VICTORY_SHOTS_S=<seconds>`, 40, 5 at
+/// least): the frame the host presents is saved there as a PNG every so many
+/// seconds (`screenshot`), named by the seconds since the start. A picture
+/// of the screen, which a bench run takes, shows what covers the game's
+/// window instead when something does (a video played full screen during
+/// the runs of 2026-12-03 22:18 to 22:33).
+fn own_shot(now: u64) {
+    static TO: OnceLock<Option<(std::path::PathBuf, u64)>> = OnceLock::new();
+    let Some((folder, every)) = TO.get_or_init(|| {
+        let folder = std::path::PathBuf::from(std::env::var_os("VICTORY_SHOTS")?);
+        let every = std::env::var("VICTORY_SHOTS_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(40);
+        Some((folder, every.max(5) * 1000))
+    }) else {
+        return;
+    };
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next {
+        return;
+    }
+    NEXT.store(now + every, Ordering::Relaxed);
+    // (The first one a period after the first sweep: nothing is drawn yet.)
+    if next != 0 {
+        crate::screenshot::request(folder.join(format!("frame-{:05}.png", now / 1000)));
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -927,6 +954,7 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    own_shot(now);
     crate::residency::refresh();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
@@ -3313,6 +3341,16 @@ fn gpu_times() -> bool {
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
+    if crate::bufcensus::on() {
+        let text = text();
+        crate::bufcensus::named(object, &text);
+        return name_noted(object, || text);
+    }
+    name_noted(object, text);
+}
+
+/// [`name`], the census of buffers apart.
+fn name_noted(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
     if crate::book::on()
         && let Ok(resource) = object.cast::<ID3D12Resource>()
@@ -15496,7 +15534,9 @@ impl Host {
             Ok(()) => {
                 MADE[0].fetch_add(1, Ordering::Relaxed);
                 MADE[1].fetch_add(size, Ordering::Relaxed);
-                Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
+                let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+                crate::bufcensus::made(&buffer, size, crate::residency::HeapClass::CpuVisible);
+                Ok((buffer, data.cast()))
             }
             Err(e) => {
                 tracing::debug!(error = %e, size, "write-back upload buffer failed; falling back to upload heap");

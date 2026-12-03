@@ -370,8 +370,9 @@ pub(crate) fn idle() -> (usize, u64) {
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 pub(crate) static TITLE_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// For the heap census: the host lists idle in [`IDLE`].
-#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+/// For the heap census and the census of buffers: the host lists idle in
+/// [`IDLE`].
+#[cfg(windows)]
 pub(crate) fn idle_lists() -> usize {
     IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
 }

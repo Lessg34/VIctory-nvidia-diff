@@ -5730,6 +5730,7 @@ pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     card_late_windows();
+    rehome_windows(video);
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -9800,6 +9801,177 @@ fn let_go_taken_over() {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         crate::host::retire(shadow);
+    }
+}
+
+/// Whether windows that stayed in the PC's memory are made again on the
+/// card once it has room (`VICTORY_WINDOWS_REHOME=1`; off by default; only
+/// with [`grow`], whose takeover it is).
+///
+/// A window the card had no room for when it was made ([`made_window`]: the
+/// card stands over four fifths of its budget for some ten seconds as the
+/// world's first frames are drawn) is one buffer in the PC's memory shared
+/// with the card for as long as the title keeps the memory. That is RAM
+/// the system holds locked from the buffer's creation, never paged out and
+/// never compressed (measured 2026-12-03 on an RTX 5070,
+/// `procmem::tests::bench_what_host_buffers_cost`: a 1 GiB buffer of that
+/// kind takes 1 GiB of the PC's free memory when it is made, and emptying
+/// the working set gives none of it back). At the house 131 to 148 such
+/// windows (650 to 692 MB) stayed there for the whole of run d-map-n,
+/// every one of them in use, while the card stood at 7.2 GB of a budget
+/// of 11.2 and the windows on the card at 2.4 GB of their 3.
+fn rehome() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = grow() && std::env::var_os("VICTORY_WINDOWS_REHOME").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("windows of title memory left in the PC's memory are made again on the card once it has room (VICTORY_WINDOWS_REHOME)");
+        }
+        on
+    })
+}
+
+/// Most windows [`rehome_windows`] makes again at one sweep, and most
+/// bytes: each is a buffer made with the windows' table locked, and filled
+/// again from title memory by the draws that read it next.
+const REHOME_AT_ONCE: usize = 6;
+const REHOME_BYTES: u64 = 32 << 20;
+/// The card's use, in hundredths of its budget, up to which a window is
+/// made again on it: just under the four fifths at which a new window is
+/// turned away ([`window_mapped_for`]), so that the new one is not in the
+/// PC's memory again. (At 72 the heist route, whose card stands at 76 to
+/// 79 hundredths, kept the 6 to 23 windows turned away there in the PC's
+/// memory, 25 to 95 MB: run h-rehome.)
+const REHOME_UNDER: u64 = 78;
+
+/// Windows [`rehome_windows`] made again on the card since the start, and
+/// their bytes.
+static REHOMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the memory line: [`REHOMED`].
+pub(crate) fn rehomed() -> [u64; 2] {
+    [REHOMED[0].load(Ordering::Relaxed), REHOMED[1].load(Ordering::Relaxed)]
+}
+
+/// For the memory line: the windows alive and their bytes, by where shaders
+/// read them: in card memory the CPU maps, in the card's own memory with a
+/// CPU's side beside it, and in the PC's memory shared with the card.
+pub(crate) fn windows_by_place() -> [[u64; 2]; 3] {
+    let mut by = [[0u64; 2]; 3];
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    for s in map.values() {
+        if !s.window || s.place.is_some() {
+            continue;
+        }
+        let i = if s.mapped { 0 } else if s.card.is_some() { 1 } else { 2 };
+        by[i][0] += 1;
+        by[i][1] += s.len;
+    }
+    by
+}
+
+/// Whether a window of `len` bytes made now would be on the card: in card
+/// memory the CPU maps ([`window_mapped_for`], whose line on the card's use
+/// the caller is under), or with a side there ([`window_admission`]).
+fn window_fits_card(len: u64) -> bool {
+    let most = window_mapped_most();
+    (most > 0
+        && host().is_some_and(|host| host.mapped_card_memory())
+        && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + len <= most)
+        || (card_late() == 0 && window_admission(len).is_ok())
+}
+
+/// Makes the windows that live in the PC's memory though the card has room
+/// now again, on the card ([`rehome`]): a new window of the same memory
+/// takes the old one's place as a longer one does with [`grow`]. [`find`]
+/// gives the new one from then on, the pass over the heap and the draws
+/// remake the slots that show the old one, what is brought up to date
+/// through the new one is through the old one too while a slot shows it
+/// ([`Shadow::forward`]), and the old one is let go, and its locked memory
+/// with it, when nothing holds it any more ([`let_go_taken_over`]).
+///
+/// Only windows asked for in the last two frames (an idle one is let go
+/// anyway), that shaders never wrote, the largest first. Called by
+/// [`let_go_idle`].
+fn rehome_windows(video: Option<[u64; 4]>) {
+    if !rehome() {
+        return;
+    }
+    let Some([budget, used, ..]) = video else {
+        return;
+    };
+    let line = budget / 100 * REHOME_UNDER;
+    if used >= line {
+        return;
+    }
+    let mut room = (line - used).min(REHOME_BYTES);
+    let frame = crate::host::moment() >> 32;
+    let (mut went, mut bytes) = (0u64, 0u64);
+    {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut due: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                s.window
+                    && s.card.is_none()
+                    && s.place.is_none()
+                    && !s.mapped
+                    && !s.written.load(Ordering::Relaxed)
+                    && !s.taken_over.load(Ordering::Relaxed)
+                    && frame.saturating_sub(s.used.load(Ordering::Relaxed) >> 32) <= 2
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        due.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
+        for key in due {
+            if went as usize >= REHOME_AT_ONCE {
+                break;
+            }
+            let len = key.1;
+            if len > room || !window_fits_card(len) {
+                continue;
+            }
+            let Some(shadow) = made_window(key.0, len) else {
+                break;
+            };
+            if !shadow.mapped && shadow.card.is_none() {
+                // Turned away after all (another thread took the room): the
+                // old one stays, and no more are tried at this sweep.
+                break;
+            }
+            let Some(old) = map.remove(&key) else {
+                continue;
+            };
+            use windows::core::Interface;
+            // As in `grown`, with the same memory.
+            let before = chained(&old.before_me.lock().unwrap_or_else(|e| e.into_inner()), &old);
+            *shadow.before_me.lock().unwrap_or_else(|e| e.into_inner()) = before;
+            if !old.taken_over.swap(true, Ordering::Relaxed) {
+                let mut taken = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
+                taken.insert(old.buffer.as_raw() as usize, old.clone());
+                TAKEN_OVER_N.store(taken.len() as u64, Ordering::Relaxed);
+            }
+            for (to, from) in [
+                (&shadow.used, &old.used),
+                (&shadow.asked[0], &old.asked[0]),
+                (&shadow.asked[1], &old.asked[1]),
+                (&shadow.unsized_asks, &old.unsized_asks),
+            ] {
+                to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            shadow.frames.store(old.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+            map.insert(key, shadow);
+            room -= len;
+            went += 1;
+            bytes += len;
+        }
+    }
+    if went > 0 {
+        REHOMED[0].fetch_add(went, Ordering::Relaxed);
+        REHOMED[1].fetch_add(bytes, Ordering::Relaxed);
+        crate::host::trail(|| {
+            format!("sweep: {went} windows of title memory in the PC's memory made again on the card ({} KiB)", bytes >> 10)
+        });
     }
 }
 

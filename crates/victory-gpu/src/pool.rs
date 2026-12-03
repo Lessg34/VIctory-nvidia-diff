@@ -381,7 +381,23 @@ struct Block<B> {
     since: u64,
     /// Bytes of its pieces taken and not free again (resting ones count).
     held: u64,
+    /// Being emptied ([`Pool::drain`]): no piece is cut from it until it is
+    /// empty, and since when (ms).
+    draining: Option<u64>,
+    /// Emptying it was given up at this time (ms; 0: never).
+    drain_failed: u64,
 }
+
+/// A block is emptied only if it holds this share of its bytes or less (a
+/// half), and the other blocks have twice what it holds free. (A quarter
+/// left three blocks, 192 MB, for the 58 to 64 MB that stay at the house:
+/// each held a little over a quarter, run r-map-drain.)
+const DRAIN_UNDER: u64 = 2;
+/// A block that is not empty this long after its emptying began is used
+/// again (a piece of it is held by something that does not let go), and is
+/// not tried again for [`DRAIN_AGAIN_MS`].
+const DRAIN_FOR_MS: u64 = 30_000;
+const DRAIN_AGAIN_MS: u64 = 300_000;
 
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
@@ -483,6 +499,7 @@ impl<B: Clone> Pool<B> {
         }
         for i in order {
             if let Some(block) = self.blocks[i].as_mut()
+                && block.draining.is_none()
                 && ripe.is(block)
                 && let Some(start) = block.free.take(len, align)
             {
@@ -492,8 +509,12 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| b.draining.is_none())?.made, i)))
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -554,7 +575,17 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(size),
+            size,
+            used_to: 0,
+            made,
+            since: crate::host::now_ms(),
+            held: 0,
+            draining: None,
+            drain_failed: 0,
+        });
         self.free_bytes += size;
         i
     }
@@ -579,7 +610,11 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
                 block.held = block.held.saturating_sub(piece.len);
-                any |= block.free.whole(block.size);
+                if block.free.whole(block.size) {
+                    any = true;
+                    // Emptied ([`Self::drain`]): a block like any other again.
+                    block.draining = None;
+                }
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -599,6 +634,62 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
+    }
+
+    /// The block that is being emptied, or the one that holds the least if
+    /// it is worth emptying ([`DRAIN_UNDER`]), from now on: no piece is cut
+    /// from it ([`Self::cut`]) until its last piece is back. Its owner then
+    /// lets go of what lies in it ([`staging_drain`]).
+    ///
+    /// A block goes back to the system only when nothing of it is in use.
+    /// The staging pool grows to what the world's loading stages in the
+    /// seconds its pieces rest ([`REST`]), and the few buffers that stay
+    /// afterwards lie over all of its blocks: 448 to 512 MB of blocks for 58
+    /// to 64 MB of staging buffers from the first minute of the house on
+    /// (runs d-diag and lc-all, 2026-12-03), all of it the PC's memory.
+    fn drain(&mut self, now: u64) -> Option<usize> {
+        self.rested(now);
+        let mut emptying = None;
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            let Some(block) = block else { continue };
+            let Some(since) = block.draining else { continue };
+            if now.saturating_sub(since) > DRAIN_FOR_MS {
+                block.draining = None;
+                block.drain_failed = now.max(1);
+            } else {
+                emptying = Some(i);
+            }
+        }
+        if emptying.is_some() {
+            return emptying;
+        }
+        let tried = |b: &Block<B>| b.drain_failed != 0 && now.saturating_sub(b.drain_failed) < DRAIN_AGAIN_MS;
+        let (i, held) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().filter(|b| b.held > 0 && b.held * DRAIN_UNDER <= b.size && !tried(b)).map(|b| (i, b.held)))
+            // (The one that holds the least: the fewest uploads made again.)
+            .min_by_key(|&(_, held)| held)?;
+        let elsewhere: u64 = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(_, b)| b.as_ref())
+            .map(|b| b.free.0.values().sum::<u64>())
+            .sum();
+        if elsewhere < held * 2 {
+            return None;
+        }
+        self.blocks[i].as_mut()?.draining = Some(now);
+        Some(i)
+    }
+
+    /// The bytes of the blocks there are, and of the pieces taken from them.
+    fn bytes(&self) -> [u64; 2] {
+        let blocks = self.blocks.iter().flatten();
+        [blocks.clone().map(|b| b.size).sum(), blocks.map(|b| b.held).sum()]
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -941,6 +1032,89 @@ impl Drop for StagingPiece {
     }
 }
 
+impl StagingPiece {
+    /// The block it lies in, as [`staging_drain`] names it.
+    pub(crate) fn block(&self) -> usize {
+        self.0.block
+    }
+}
+
+/// Whether the staging pool's sparse blocks are emptied and let go
+/// (`VICTORY_STAGING_DRAIN=1`; off by default): see [`Pool::drain`].
+pub(crate) fn staging_drain_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_STAGING_DRAIN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("sparse blocks of texture staging are emptied and let go (VICTORY_STAGING_DRAIN)");
+        }
+        on
+    })
+}
+
+/// Whether blocks of texture staging are made in card memory the CPU maps
+/// (`VICTORY_STAGING_CARD=1`; off by default).
+///
+/// An upload buffer is the system's to place, and on this card it places it
+/// in the PC's memory shared with the card, RAM held locked for as long as
+/// the block lives, from the moment the layer holds any card memory the CPU
+/// maps, which the windows of title memory are. Measured 2026-12-03 on an
+/// RTX 5070 (`procmem::tests::bench_where_upload_buffers_go`): 23 upload
+/// buffers of 64 MiB in a row went to the card's own memory and the next to
+/// the PC's; with 1 GiB of card memory the CPU maps held, all twelve went to
+/// the PC's. In the game the first three blocks, made before the world,
+/// went to the card and every later one to the PC's memory (run
+/// r-map-rehome): 192 to 512 MB of locked RAM in play. Asked for by name
+/// they are in the card's memory whatever else is held; a texture's bytes
+/// are then written across the bus as the windows' are, and the copy into
+/// the texture crosses none.
+fn staging_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_STAGING_CARD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("blocks of texture staging are made in card memory the CPU maps while the card has room (VICTORY_STAGING_CARD)");
+        }
+        on
+    })
+}
+
+/// Blocks of texture staging made in card memory the CPU maps since the
+/// start, and those made as upload buffers though [`staging_card`] is on
+/// (the card over four fifths of its budget, or the buffer refused).
+static STAGING_CARD_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A new block of texture staging of `size` bytes, mapped: with
+/// [`staging_card`] in card memory the CPU maps while the card's use stays
+/// under four fifths of its budget (the windows' line,
+/// `shadow::window_mapped_for`: textures come first), else an upload buffer.
+fn staging_block(host: &crate::host::Host, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+    if staging_card() && host.mapped_card_memory() {
+        let room = host.video_memory().is_none_or(|[budget, used, ..]| used + size <= budget / 10 * 8);
+        if room && let Some(made) = host.mapped_card_buffer(size, false) {
+            STAGING_CARD_MADE[0].fetch_add(1, Ordering::Relaxed);
+            return Ok(made);
+        }
+        STAGING_CARD_MADE[1].fetch_add(1, Ordering::Relaxed);
+    }
+    host.try_upload_buffer_own(size)
+}
+
+/// The block of the staging pool that is being emptied, if one is
+/// ([`Pool::drain`]): the staging buffers that lie in it are to be let go
+/// (`crate::texture::let_go_staging`); the next upload of their textures
+/// takes a piece of a fuller block.
+pub(crate) fn staging_drain() -> Option<usize> {
+    lock(&STAGING).drain(now())
+}
+
+/// For the memory line: the bytes of the blocks of staging buffers, of
+/// upload buffers and of shared buffers (all the PC's memory), and of the
+/// pieces taken from each.
+pub(crate) fn host_blocks() -> [[u64; 2]; 3] {
+    [lock(&STAGING).bytes(), lock(&UPLOADS).bytes(), lock(&SHARED).bytes()]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StagingGrowth {
     preferred: u64,
@@ -1004,8 +1178,28 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // Copy the growth preference so neither lock is held across D3D12 calls.
         let previous = *lock(&STAGING_GROWTH);
         let mut growth = previous;
-        BlockGrowth::Attempted(match growth.make(bytes, now(), |size| host.try_upload_buffer_own(size)) {
+        // Where the system puts the block, said for the first few: an upload
+        // buffer made alone on this card is counted in the card's own
+        // memory, not in the PC's shared with it (RTX 5070 with a resizable
+        // BAR, `procmem::tests::bench_what_host_buffers_cost`).
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let before = (SAID.load(Ordering::Relaxed) < 40).then(|| host.video_memory_groups()).flatten();
+        BlockGrowth::Attempted(match growth.make(bytes, now(), |size| staging_block(host, size)) {
             Ok(((buffer, data), size)) => {
+                if let (Some(before), Some(after)) = (before, host.video_memory_groups()) {
+                    SAID.fetch_add(1, Ordering::Relaxed);
+                    let grew = |group: usize| (after[group][1] as i64 - before[group][1] as i64) >> 20;
+                    tracing::info!(
+                        "a block of texture staging of {} MB made: the card's own memory in use changed by {} MB meanwhile, the PC's shared with the card by {} MB (in use now: {} and {} MB; blocks asked for in card memory the CPU maps so far: {} made there, {} not)",
+                        size >> 20,
+                        grew(0),
+                        grew(1),
+                        after[0][1] >> 20,
+                        after[1][1] >> 20,
+                        STAGING_CARD_MADE[0].load(Ordering::Relaxed),
+                        STAGING_CARD_MADE[1].load(Ordering::Relaxed),
+                    );
+                }
                 if growth != previous {
                     growth.retry_full_at = now().saturating_add(GROWTH_BACKOFF_MS);
                     *lock(&STAGING_GROWTH) = growth;
@@ -1796,6 +1990,84 @@ mod tests {
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), blocks - 1);
         assert_eq!(pool.fullness().iter().sum::<u64>(), pool.blocks() as u64);
+    }
+
+    /// Three blocks of sixteenths: the first with `left` of its pieces still
+    /// taken, the second full, the third half full. The pool, the first
+    /// block's index and pieces still taken, and the third block's index.
+    fn sparse_first_block(left: usize) -> (Pool<u32>, usize, Vec<Piece>, usize) {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let pieces: Vec<Piece> = (0..40).map(|_| pool.take(BLOCK / 16, 512, 0, make).unwrap().0).collect();
+        assert_eq!(pool.blocks(), 3);
+        let (first, third) = (pieces[0].block, pieces[39].block);
+        // Full, full and half full: none is sparse.
+        assert_eq!(pool.drain(0), None);
+        let mut kept = Vec::new();
+        for p in pieces.into_iter().filter(|p| p.block == first) {
+            if kept.len() < left {
+                kept.push(p);
+            } else {
+                pool.give(p, 0);
+            }
+        }
+        (pool, first, kept, third)
+    }
+
+    /// A block that holds little while the others have room for twice that
+    /// is emptied: nothing more is cut from it, and once its last piece is
+    /// back it is a block like any other, the first to go.
+    #[test]
+    fn the_sparsest_block_is_emptied() {
+        let (mut pool, first, kept, third) = sparse_first_block(2);
+        // (Its pieces rest: it still holds all sixteen.)
+        assert_eq!(pool.drain(REST - 1), None);
+        assert_eq!(pool.drain(REST), Some(first));
+        let (p, ..) = pool.take(BLOCK / 16, 512, REST, || None).unwrap();
+        assert_eq!(p.block, third, "nothing is cut from a block that is being emptied");
+        assert_eq!(pool.drain(REST + 1), Some(first), "the same block until it is empty");
+        for p in kept {
+            pool.give(p, REST + 1);
+        }
+        // Empty: it is no longer the one, and no other is sparse.
+        assert_eq!(pool.drain(2 * REST + 1), None);
+        assert_eq!(pool.census().empty, 1);
+        assert_eq!(pool.bytes(), [3 * BLOCK, BLOCK + 9 * (BLOCK / 16)]);
+        pool.reclaim(2 * REST + 1, 0, true);
+        assert_eq!(pool.blocks(), 2);
+        // Pieces are cut from it again had it stayed: the mark is gone.
+        assert!(pool.blocks.iter().flatten().all(|b| b.draining.is_none()));
+    }
+
+    /// A block whose pieces do not come back is used again after a while and
+    /// left alone for some minutes; one the others have no room for is never
+    /// begun.
+    #[test]
+    fn a_block_that_does_not_empty_is_used_again() {
+        let (mut pool, first, _kept, third) = sparse_first_block(2);
+        assert_eq!(pool.drain(REST), Some(first));
+        let later = REST + DRAIN_FOR_MS + 1;
+        assert_eq!(pool.drain(later), None, "given up, and not begun again at once");
+        // The third block filled: the next piece lies in the first again.
+        for _ in 0..8 {
+            assert_eq!(pool.take(BLOCK / 16, 512, later, || None).unwrap().0.block, third);
+        }
+        assert_eq!(pool.take(BLOCK / 16, 512, later, || None).unwrap().0.block, first);
+        // (Three sixteenths taken, thirteen free elsewhere: none. It is sparse, but was tried.)
+        assert_eq!(pool.drain(later + DRAIN_AGAIN_MS - 1), None);
+
+        // Two blocks, one of them full: no room elsewhere for what the sparse one holds.
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let pieces: Vec<Piece> = (0..32).map(|_| pool.take(BLOCK / 16, 512, 0, || Some(1)).unwrap().0).collect();
+        let first = pieces[0].block;
+        for p in pieces.into_iter().filter(|p| p.block == first).skip(2) {
+            pool.give(p, 0);
+        }
+        assert_eq!(pool.drain(REST), None);
     }
 
     #[test]

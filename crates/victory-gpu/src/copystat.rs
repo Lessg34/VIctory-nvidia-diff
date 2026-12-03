@@ -592,6 +592,104 @@ fn name_big(size: usize) {
     NAMING_BIG.with(|n| n.set(false));
 }
 
+/// Our own blocks of [`LARGE`] bytes and more alive now: where each is (0:
+/// none), its bytes, and the callers that made it, innermost first. The
+/// counters say 659 MB lay in 107 such blocks in the house (run lc-all,
+/// 2026-12-03), a quarter of it the title's audio memory, and nothing said
+/// whose the rest was.
+const LARGE: usize = 1 << 20;
+const LARGE_SLOTS: usize = 1024;
+const LARGE_FRAMES: usize = 14;
+static LARGE_AT: [std::sync::atomic::AtomicUsize; LARGE_SLOTS] = [const { std::sync::atomic::AtomicUsize::new(0) }; LARGE_SLOTS];
+static LARGE_BYTES: [AtomicU64; LARGE_SLOTS] = [const { AtomicU64::new(0) }; LARGE_SLOTS];
+static LARGE_FROM: [[std::sync::atomic::AtomicUsize; LARGE_FRAMES]; LARGE_SLOTS] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; LARGE_FRAMES] }; LARGE_SLOTS];
+
+/// A block of [`LARGE`] bytes or more was made at `at`, or released there.
+/// (Nothing here allocates: it runs inside the allocator.)
+fn large(at: *mut u8, size: usize, made: bool) {
+    if size < LARGE {
+        return;
+    }
+    let first = (at as usize >> 16) % LARGE_SLOTS;
+    for k in 0..LARGE_SLOTS {
+        let i = (first + k) % LARGE_SLOTS;
+        if made {
+            if LARGE_AT[i].compare_exchange(0, at as usize, Relaxed, Relaxed).is_ok() {
+                LARGE_BYTES[i].store(size as u64, Relaxed);
+                #[cfg(windows)]
+                {
+                    let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); LARGE_FRAMES];
+                    // SAFETY: room for as many frames as asked for; skips this function and the allocator's.
+                    let n = unsafe {
+                        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+                            2,
+                            LARGE_FRAMES as u32,
+                            frames.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        )
+                    } as usize;
+                    for (j, from) in LARGE_FROM[i].iter().enumerate() {
+                        from.store(if j < n { frames[j] as usize } else { 0 }, Relaxed);
+                    }
+                }
+                return;
+            }
+        } else if LARGE_AT[i].load(Relaxed) == at as usize {
+            LARGE_BYTES[i].store(0, Relaxed);
+            LARGE_AT[i].store(0, Relaxed);
+            return;
+        }
+    }
+}
+
+/// Our own blocks of [`LARGE`] bytes and more alive, summed by the callers
+/// that made them, the most bytes first: MB, blocks, and the callers as
+/// offsets into our image (the bench's symbolize.ps1 names them from the
+/// build's .pdb).
+fn large_blocks() -> String {
+    let mut ours = std::ptr::null_mut();
+    #[cfg(windows)]
+    // SAFETY: looks up the module holding this function, no reference taken.
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            large_blocks as fn() -> String as usize as *const u16,
+            &mut ours,
+        );
+    }
+    let base = ours as usize;
+    let mut by_callers: std::collections::HashMap<[usize; LARGE_FRAMES], (u64, u64)> = std::collections::HashMap::new();
+    let (mut blocks, mut bytes) = (0u64, 0u64);
+    for i in 0..LARGE_SLOTS {
+        let size = LARGE_BYTES[i].load(Relaxed);
+        if LARGE_AT[i].load(Relaxed) == 0 || size == 0 {
+            continue;
+        }
+        let from: [usize; LARGE_FRAMES] = std::array::from_fn(|j| LARGE_FROM[i][j].load(Relaxed));
+        let entry = by_callers.entry(from).or_default();
+        entry.0 += size;
+        entry.1 += 1;
+        blocks += 1;
+        bytes += size;
+    }
+    let mut most: Vec<([usize; LARGE_FRAMES], (u64, u64))> = by_callers.into_iter().collect();
+    most.sort_unstable_by_key(|&(_, (size, _))| std::cmp::Reverse(size));
+    let text: Vec<String> = most
+        .iter()
+        .take(24)
+        .map(|(from, (size, n))| {
+            let callers: Vec<String> =
+                from.iter().take_while(|&&f| f != 0).map(|&f| format!("victory+{:#x}", f.wrapping_sub(base))).collect();
+            format!("{:.1} MB in {n} from {}", *size as f64 / (1 << 20) as f64, callers.join(" "))
+        })
+        .collect();
+    format!("{blocks} blocks, {} MB; {}", bytes >> 20, if text.is_empty() { "none".into() } else { text.join(" | ") })
+}
+
 /// The sizes of our own big blocks alive, largest first, in MB.
 fn big_blocks() -> String {
     let mut sizes: Vec<u64> = BIG_BYTES.iter().map(|b| b.load(Relaxed)).filter(|&b| b != 0).collect();
@@ -614,6 +712,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            large(at, layout.size(), true);
         }
         at
     }
@@ -624,6 +723,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            large(at, layout.size(), true);
         }
         at
     }
@@ -631,6 +731,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
+        large(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         unsafe { mimalloc::MiMalloc.dealloc(at, layout) };
     }
@@ -643,6 +744,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own(size, true);
             big(at, layout.size(), false);
             big(moved, size, true);
+            large(at, layout.size(), false);
+            large(moved, size, true);
         }
         moved
     }
@@ -1474,6 +1577,7 @@ fn log_memory() {
         big_blocks(),
     );
     tracing::info!("memory, our own blocks from 64 KiB to 1 MiB alive, by size: {}", mid_blocks());
+    tracing::info!("memory, our own blocks of 1 MiB and more alive, by the callers that made them: {}", large_blocks());
     tracing::info!("memory, the storage of reset lists: {}", crate::host::list_spares_line());
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists

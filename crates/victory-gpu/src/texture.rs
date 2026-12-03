@@ -895,6 +895,64 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+    drain_staging();
+}
+
+/// Staging buffers let go because their block was being emptied
+/// ([`drain_staging`]) since the start, and their bytes.
+static DRAINED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Lets go of staging buffers that lie in the block of the staging pool
+/// that is being emptied (`crate::pool::staging_drain`, with
+/// `VICTORY_STAGING_DRAIN=1`), some megabytes at a time, twice a second.
+/// A list that recorded a use of one holds it until its reset, as ever; the
+/// next list that samples its texture makes a staging buffer anew in a
+/// fuller block, detiles and uploads once more, as after [`let_go_idle`].
+/// Once the last piece of the block is back the block goes to the system
+/// (`crate::pool`, the empty blocks past the spare ones).
+fn drain_staging() {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// The most that is let go at a time: each is detiled and uploaded again
+    /// by the next list that samples it (about half a millisecond a megabyte).
+    const BYTES: u64 = 4 << 20;
+    const EVERY_MS: u64 = 500;
+    if !crate::pool::staging_drain_on() {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now.saturating_sub(last) < EVERY_MS || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some(block) = crate::pool::staging_drain() else {
+        return;
+    };
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else {
+        return;
+    };
+    let (mut went, mut bytes) = (0u64, 0u64);
+    map.retain(|_, s| {
+        if bytes >= BYTES || !s._piece.as_ref().is_some_and(|piece| piece.block() == block) {
+            return true;
+        }
+        went += 1;
+        bytes += s.bytes;
+        false
+    });
+    if went > 0 {
+        DRAINED[0].fetch_add(went, Relaxed);
+        DRAINED[1].fetch_add(bytes, Relaxed);
+        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), their block is being emptied", bytes >> 10));
+    }
+}
+
+/// For the memory line: staging buffers let go for their block to be
+/// emptied ([`drain_staging`]), and their bytes.
+pub(crate) fn drained() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [DRAINED[0].load(Relaxed), DRAINED[1].load(Relaxed)]
 }
 
 /// [`let_go_idle`] with the idle time given; how many went and their bytes.

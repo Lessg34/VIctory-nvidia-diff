@@ -595,7 +595,9 @@ pub(crate) fn class_of(resource: &ID3D12Resource) -> HeapClass {
 
 /// A host buffer was created: count it by the class the API reports.
 pub(crate) fn placed(resource: &ID3D12Resource, bytes: u64) {
-    let [count, total] = &MADE_BY_CLASS[class_of(resource).index()];
+    let class = class_of(resource);
+    crate::bufcensus::made(resource, bytes, class);
+    let [count, total] = &MADE_BY_CLASS[class.index()];
     count.fetch_add(1, Ordering::Relaxed);
     total.fetch_add(bytes, Ordering::Relaxed);
 }

@@ -316,6 +316,12 @@ fn log() {
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
     let copies = crate::shadow::live_copies();
     let staging = crate::texture::live_staging_bytes();
+    let blocks = crate::pool::host_blocks();
+    let drained = crate::texture::drained();
+    let windows = crate::shadow::windows_by_place();
+    let rehomed = crate::shadow::rehomed();
+    // (At the same instant as the counts above, to set one against the other.)
+    let video = crate::host::host().and_then(|host| host.video_memory_groups()).unwrap_or_default();
     let [lists_held, lists_held_bytes] = [crate::host::ALIVE[6].load(Relaxed), crate::host::ALIVE[7].load(Relaxed)];
     let heap = [HEAP_BLOCKS[0].load(Relaxed), HEAP_BLOCKS[1].load(Relaxed)];
     let sections = [SECTIONS[0].load(Relaxed), SECTIONS[1].load(Relaxed)];
@@ -350,7 +356,11 @@ fn log() {
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
-         PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
+         PC's memory shared with the card: staging of textures {} MB in blocks of {} MB ({} let go for their block to \
+         be emptied, {} MB), blocks of upload buffers {} MB ({} MB taken) and of shared buffers {} MB ({} MB taken), \
+         upload buffers held by lists {} ({} MB); windows of title memory: {} in card memory the CPU maps ({} MB), \
+         {} with a side on the card ({} MB), {} in the PC's memory ({} MB), {} made again on the card since the \
+         start ({} MB); as the system counts it now: the card's own {} MB, the PC's shared with the card {} MB | named \
          {} MB, unnamed {} MB of the private bytes; 32 MiB private slabs {}; largest at host addresses: {}{heaps}",
         mb(private),
         mb(working),
@@ -378,13 +388,48 @@ fn log() {
         mb(saved),
         mb(trimmed),
         mb(staging),
+        mb(blocks[0][0]),
+        drained[0],
+        mb(drained[1]),
+        mb(blocks[1][0]),
+        mb(blocks[1][1]),
+        mb(blocks[2][0]),
+        mb(blocks[2][1]),
         lists_held,
         mb(lists_held_bytes),
+        windows[0][0],
+        mb(windows[0][1]),
+        windows[1][0],
+        mb(windows[1][1]),
+        windows[2][0],
+        mb(windows[2][1]),
+        rehomed[0],
+        mb(rehomed[1]),
+        mb(video[0][1]),
+        mb(video[1][1]),
         mb(found),
         mb(private.saturating_sub(found)),
         census.slabs,
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
+    if crate::bufcensus::on() {
+        // (A host list and what it recorded lie in the PC's memory shared
+        // with the card too, and in the process's heap: 256 lists of 4,000
+        // copies took 170 MB of the one and 318 MB of the other,
+        // `tests::bench_what_else_is_shared`.)
+        tracing::info!(
+            "buffers alive by the memory they lie in (VICTORY_BUFFER_CENSUS; the system counts {} MB in the PC's memory shared with the card and {} MB in the card's own; host lists alive {}, of them idle in the pool {}, preludes alive {}, allocators taken anew since the start {} and {} of preludes, idle lists destroyed {}): {}",
+            mb(video[1][1]),
+            mb(video[0][1]),
+            crate::host::ALIVE[0].load(Relaxed),
+            crate::list::idle_lists(),
+            crate::host::PRELUDES_ALIVE.load(Relaxed),
+            crate::host::ALLOCATOR_TRIMS[0].load(Relaxed),
+            crate::host::ALLOCATOR_TRIMS[1].load(Relaxed),
+            crate::list::TRIMMED_LISTS.load(Relaxed),
+            crate::bufcensus::report()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +481,291 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+    }
+
+    /// What a host buffer of each kind costs when it is made, when every
+    /// page of it has been written, and when our working set is emptied
+    /// (what stays in RAM then is held locked): in the PC's free memory, in
+    /// what is left to commit, in our working set and private bytes, and in
+    /// the system's two groups of card memory. Ordinary memory first, as the
+    /// reference.
+    /// `cargo test -p victory-gpu --lib bench_what_host_buffers_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement on this PC's card: run with --ignored --nocapture"]
+    fn bench_what_host_buffers_cost() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+        let Some(host) = crate::host::host() else { return };
+        const SIZE: u64 = 1 << 30;
+        let read = || {
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            let (ws, private) = process_memory();
+            let (free, commit) = system_memory();
+            let groups = host.video_memory_groups().unwrap_or_default();
+            [free, commit, ws, private, groups[0][1], groups[1][1]].map(|b| (b >> 20) as i64)
+        };
+        let say = |what: &str, before: [i64; 6], after: [i64; 6]| {
+            let d: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
+            println!(
+                "{what}: PC free {:+} MB, left to commit {:+}, working set {:+}, private {:+}, card {:+}, shared with the card {:+}",
+                d[0], d[1], d[2], d[3], d[4], d[5]
+            );
+        };
+        let empty = || {
+            // SAFETY: our own process.
+            unsafe {
+                windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                )
+            };
+            // (Time for the system to compress what it took.)
+            std::thread::sleep(std::time::Duration::from_secs(6));
+        };
+        let start = read();
+        let mut plain: Vec<u8> = Vec::new();
+        plain.reserve_exact(SIZE as usize);
+        say("ordinary memory, reserved", start, read());
+        plain.resize(SIZE as usize, 0x5a);
+        say("ordinary memory, written", start, read());
+        empty();
+        say("ordinary memory, working set emptied", start, read());
+        std::hint::black_box(&plain);
+        drop(plain);
+        say("ordinary memory, let go", start, read());
+        for kind in 0..4 {
+            let name = ["upload", "shared (custom, write-back)", "card memory the CPU maps", "card memory"][kind];
+            let start = read();
+            let made: Option<(ID3D12Resource, *mut u8)> = match kind {
+                0 => host.upload_buffer_own(SIZE),
+                1 => host.shared_buffer_own(SIZE),
+                2 => host.mapped_card_buffer(SIZE, false),
+                _ => host.uav_buffer_now(SIZE).map(|b| (b, std::ptr::null_mut())),
+            };
+            let Some((buffer, data)) = made else {
+                println!("{name}: not made");
+                continue;
+            };
+            say(&format!("{name}, made"), start, read());
+            if !data.is_null() {
+                // SAFETY: the buffer's mapping, `SIZE` bytes.
+                unsafe { std::ptr::write_bytes(data, 0x5a, SIZE as usize) };
+                say(&format!("{name}, written"), start, read());
+                empty();
+                say(&format!("{name}, working set emptied"), start, read());
+            }
+            drop(buffer);
+            say(&format!("{name}, let go"), start, read());
+        }
+    }
+
+    /// Where the system puts upload buffers made one after the other: in the
+    /// card's own memory, or in the PC's memory shared with the card (RAM it
+    /// holds locked). In the game the first three blocks of texture staging
+    /// went to the card and every later one to the PC's memory (run
+    /// r-map-rehome, 2026-12-03).
+    /// `cargo test -p victory-gpu --lib bench_where_upload_buffers_go -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement on this PC's card: run with --ignored --nocapture"]
+    fn bench_where_upload_buffers_go() {
+        let Some(host) = crate::host::host() else { return };
+        let read = || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let groups = host.video_memory_groups().unwrap_or_default();
+            [groups[0][1], groups[1][1]].map(|b| (b >> 20) as i64)
+        };
+        let round = |what: &str, size: u64, n: usize, every: usize| {
+            let mut held = Vec::new();
+            let mut line = String::new();
+            let start = read();
+            let mut before = start;
+            for i in 0..n {
+                let Some(made) = host.upload_buffer_own(size) else {
+                    line += &format!(" (none made at {i})");
+                    break;
+                };
+                // SAFETY: the buffer's mapping, `size` bytes.
+                unsafe { std::ptr::write_bytes(made.1, 0x5a, size as usize) };
+                held.push(made);
+                if (i + 1) % every == 0 {
+                    let after = read();
+                    line += &format!(" {}:{:+}/{:+}", i + 1, after[0] - before[0], after[1] - before[1]);
+                    before = after;
+                }
+            }
+            let end = read();
+            println!(
+                "{what}{n} upload buffers of {} KiB, card/shared MB at each step:{line}; in all: card {:+}, shared {:+}",
+                size >> 10,
+                end[0] - start[0],
+                end[1] - start[1]
+            );
+            drop(held);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        };
+        round("", 64 << 20, 24, 1);
+        round("", 4 << 20, 128, 16);
+        round("", 64 << 10, 2048, 256);
+        // (As the windows of title memory do in the game.)
+        let mapped = host.mapped_card_buffer(1 << 30, false);
+        round(if mapped.is_some() { "with 1 GiB of card memory the CPU maps held: " } else { "(no card memory the CPU maps) " }, 64 << 20, 12, 1);
+        drop(mapped);
+        // (With the PC's own memory short, as it is in the game: 9 GiB written and held.)
+        let (free, _) = system_memory();
+        let take = free.saturating_sub(2 << 30).min(11 << 30) as usize;
+        let mut plain: Vec<u8> = Vec::new();
+        plain.reserve_exact(take);
+        plain.resize(take, 0x5a);
+        round(&format!("with {} MB of ordinary memory held ({} MB of the PC's free now): ", take >> 20, system_memory().0 >> 20), 64 << 20, 12, 1);
+        std::hint::black_box(&plain);
+    }
+
+    /// What else than buffers the system counts in the PC's memory shared
+    /// with the card: descriptor heaps, and command lists with what they
+    /// recorded. (The census of buffers left some 520 MB of it unexplained
+    /// at the house, run r-census of 2026-12-03.)
+    /// `cargo test -p victory-gpu --lib bench_what_else_is_shared -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement on this PC's card: run with --ignored --nocapture"]
+    fn bench_what_else_is_shared() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, ID3D12DescriptorHeap,
+        };
+        let Some(host) = crate::host::host() else { return };
+        let read = || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let (ws, private) = process_memory();
+            let (free, _) = system_memory();
+            let groups = host.video_memory_groups().unwrap_or_default();
+            [free, ws, private, groups[0][1], groups[1][1]].map(|b| (b >> 10) as i64)
+        };
+        let say = |what: &str, before: [i64; 5], after: [i64; 5]| {
+            let d: Vec<f64> = before.iter().zip(&after).map(|(b, a)| (a - b) as f64 / 1024.0).collect();
+            println!(
+                "{what}: PC free {:+.1} MB, working set {:+.1}, private {:+.1}, card {:+.1}, shared with the card {:+.1}",
+                d[0], d[1], d[2], d[3], d[4]
+            );
+        };
+        for (what, kind, count, flags) in [
+            ("a shader-visible view heap of 1,000,000", D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1_000_000u32, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
+            ("a second shader-visible view heap of 1,000,000", D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1_000_000, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
+            ("a view heap of 1,000,000 shaders do not see", D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1_000_000, D3D12_DESCRIPTOR_HEAP_FLAG_NONE),
+            ("a shader-visible sampler heap of 2,048", D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
+        ] {
+            let before = read();
+            // SAFETY: plain heap creation.
+            let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, Flags: flags, NodeMask: 0 })
+            };
+            match &heap {
+                Ok(_) => say(what, before, read()),
+                Err(e) => println!("{what}: not made ({e})"),
+            }
+            std::mem::forget(heap);
+        }
+        // Command lists with what they recorded, from none to many commands;
+        // then let go, with work on the queue since (a driver frees behind
+        // what runs), and once more after ten seconds.
+        let (Some(from), Some(to)) = (host.uav_buffer_now(64 << 10), host.uav_buffer_now(64 << 10)) else { return };
+        let start = read();
+        for (n, copies) in [(512usize, 0u64), (512, 40), (512, 400), (256, 4000), (256, 4000)] {
+            let before = read();
+            let mut lists = Vec::new();
+            for _ in 0..n {
+                let Ok(list) = host.new_list() else { break };
+                for i in 0..copies {
+                    // SAFETY: recorded only, never run.
+                    unsafe { list.list.CopyBufferRegion(&to, (i % 64) * 256, &from, (i % 64) * 256, 256) };
+                }
+                lists.push(list);
+            }
+            say(&format!("{} command lists of {copies} copies each, recorded", lists.len()), before, read());
+            drop(lists);
+            for _ in 0..8 {
+                if let Ok(list) = host.new_list() {
+                    list.close();
+                    host.execute(&[&list]);
+                }
+            }
+            say("    let go, and eight empty lists run since", before, read());
+            say("    (all of it, since the first list)", start, read());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        say("ten seconds later, since the first list", start, read());
+    }
+
+    /// What a command allocator and a command list cost each, apart: 512
+    /// empty host lists took 348 MB of working set and 103 MB of the PC's
+    /// memory shared with the card ([`bench_what_else_is_shared`]), and the
+    /// game keeps some 1,600 of them.
+    /// `cargo test -p victory-gpu --lib bench_what_a_command_list_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement on this PC's card: run with --ignored --nocapture"]
+    fn bench_what_a_command_list_costs() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_FLAG_NONE, D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device4,
+            ID3D12GraphicsCommandList,
+        };
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        let read = || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let (ws, private) = process_memory();
+            let (free, _) = system_memory();
+            let groups = host.video_memory_groups().unwrap_or_default();
+            [free, ws, private, groups[0][1], groups[1][1]].map(|b| (b >> 10) as i64)
+        };
+        let say = |what: &str, before: [i64; 5], after: [i64; 5]| {
+            let d: Vec<f64> = before.iter().zip(&after).map(|(b, a)| (a - b) as f64 / 1024.0).collect();
+            println!(
+                "{what}: PC free {:+.1} MB, working set {:+.1}, private {:+.1}, card {:+.1}, shared with the card {:+.1}",
+                d[0], d[1], d[2], d[3], d[4]
+            );
+        };
+        const N: usize = 512;
+        let Ok(device) = host.device.cast::<ID3D12Device4>() else { return };
+        let start = read();
+        let before = read();
+        // SAFETY: plain object creation, here and below; nothing is run.
+        let allocators: Vec<ID3D12CommandAllocator> =
+            (0..N).filter_map(|_| unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()).collect();
+        say(&format!("{} command allocators alone", allocators.len()), before, read());
+        let before = read();
+        let lists: Vec<ID3D12GraphicsCommandList> = (0..N)
+            .filter_map(|_| unsafe { device.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE) }.ok())
+            .collect();
+        say(&format!("{} command lists made closed, with no allocator", lists.len()), before, read());
+        let before = read();
+        for (list, allocator) in lists.iter().zip(&allocators) {
+            let _ = unsafe { list.Reset(allocator, None) };
+        }
+        say("  each reset onto an allocator of its own (open, nothing recorded)", before, read());
+        let before = read();
+        for list in &lists {
+            let _ = unsafe { list.Close() };
+        }
+        say("  each closed", before, read());
+        let before = read();
+        for allocator in &allocators {
+            let _ = unsafe { allocator.Reset() };
+        }
+        say("  the allocators reset", before, read());
+        let before = read();
+        drop(lists);
+        say("  the lists let go, the allocators kept", before, read());
+        // One list that records onto each allocator in turn, as a pool of
+        // allocators with few lists would.
+        let before = read();
+        if let Ok(list) = unsafe { device.CreateCommandList1::<ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE) } {
+            for allocator in &allocators {
+                let _ = unsafe { list.Reset(allocator, None) };
+                let _ = unsafe { list.Close() };
+            }
+        }
+        say("  one list reset onto each allocator in turn and closed", before, read());
+        let before = read();
+        drop(allocators);
+        say("  the allocators let go", before, read());
+        say("all of it", start, read());
     }
 
     #[test]
