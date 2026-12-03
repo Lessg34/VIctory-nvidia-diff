@@ -3958,6 +3958,41 @@ fn slot_plan(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool,
     }
 }
 
+/// What [`slot_evict`] lets go for a byte limit on host textures the player
+/// set, with `held` bytes in them: nothing up to nine tenths of the limit,
+/// then what is over eight tenths of it, at most `cap` a pass. Between the
+/// two it rests, as [`slot_plan`] does between its lines.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn limit_plan(held: u64, limit: u64, cap: u64) -> u64 {
+    if held <= limit / 10 * 9 { 0 } else { held.saturating_sub(limit / 10 * 8).min(cap) }
+}
+
+/// How long a texture must have gone unused, and unmarked by shaders, before
+/// [`slot_evict`] may take it, from the sweep's own idle time `idle_ms`:
+/// 3 s with the card over its budget; else that time, `floor` at least and
+/// 15 s at most (or `floor`, if that is more).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_evict_idle(over_budget: bool, idle_ms: u64, floor: u64) -> u64 {
+    if over_budget { 3_000 } else { idle_ms.clamp(floor, floor.max(15_000)) }
+}
+
+/// `VICTORY_SLOT_EVICT_IDLE_MS`: the least time unused before slot eviction
+/// takes a texture, in milliseconds (4,000 unset; 1,000 to 100,000, the
+/// frame ring's reach). With `VICTORY_SAMPLED_EVICT=1` a texture goes once no
+/// shader marked it for that long, and comes back only after a shader read
+/// it again and the marks were read back (`crate::sampled`): the longer the
+/// time, the fewer textures go that the next look round needs.
+#[cfg(windows)]
+fn slot_evict_idle_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_SLOT_EVICT_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(4_000, |ms| ms.clamp(1_000, 100_000))
+    })
+}
+
 /// In the automatic budget's counted path, the queue's byte line can be
 /// lower than the rounded, clamped percentage. It refuses at equality.
 /// Keep the six-point gap below that line even when it falls below the
@@ -4287,11 +4322,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
-    let evict_idle_ms = if over_budget {
-        3_000
-    } else {
-        idle_ms.clamp(4_000, 15_000)
-    };
+    let evict_idle_ms = slot_evict_idle(over_budget, idle_ms, slot_evict_idle_floor());
     let cutoff = record_frame_ring(frame, now_ms, evict_idle_ms);
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
@@ -4325,8 +4356,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let (on, need) =
                 slot_plan_for_queue(EVICTING.load(Relaxed), budget, counted, (high, low, cap), room_eff, align);
             EVICTING.store(on, Relaxed);
-            SLOT_STATE[0].store(u64::from(on), Relaxed);
-            need
+            // A byte limit the player set (`VICTORY_TEXTURE_BUDGET_MB`) fills
+            // while the card is still under its own line, and eviction, which
+            // goes by the card, then never starts: the first uploads are
+            // refused for good (2026-12-02, a 12 GB card held to 3,500 MB:
+            // 1,126 refused in 5 s after 20 minutes, 2,384 MB of the limit in
+            // textures no shader had marked). So it also works for that limit.
+            let for_limit = asked_texture_budget().map_or(0, |limit| limit_plan(HOST_TEXTURES[1].load(Relaxed), limit, cap));
+            SLOT_STATE[0].store(u64::from(on || for_limit > 0), Relaxed);
+            need.max(for_limit)
         }
         None => 0,
     };
@@ -6654,6 +6692,41 @@ mod tests {
         // Under the low line: off, and it stays off until the high one again.
         assert_eq!(slot_plan(true, 750, high, low, cap), (false, 0));
         assert_eq!(slot_plan(false, 840, high, low, cap), (false, 0));
+    }
+
+    /// A limit the player set on host textures: nothing up to nine tenths of
+    /// it, then what is over eight tenths, a capped step at a time. The
+    /// figures of 2026-12-02: 3,500 MB, full, 256 MB a pass.
+    #[test]
+    fn slot_eviction_works_for_a_set_limit_before_it_is_full() {
+        let mb = 1u64 << 20;
+        let (limit, cap) = (3_500 * mb, 256 * mb);
+        assert_eq!(limit_plan(0, limit, cap), 0);
+        assert_eq!(limit_plan(3_000 * mb, limit, cap), 0);
+        assert_eq!(limit_plan(3_150 * mb, limit, cap), 0);
+        // Over nine tenths: down toward eight tenths (2,800 MB), capped.
+        assert_eq!(limit_plan(3_500 * mb, limit, cap), cap);
+        assert_eq!(limit_plan(3_200 * mb, limit, cap), cap);
+        // A small limit: the step is what is over eight tenths.
+        assert_eq!(limit_plan(950 * mb, 1_000 * mb, cap), 150 * mb);
+        // After a step that left it at nine tenths or under, it rests.
+        assert_eq!(limit_plan(3_500 * mb - 2 * cap, limit, cap), 0);
+    }
+
+    /// The idle time of slot eviction: the sweep's own within the floor and
+    /// 15 s (or the floor, if that is more); 3 s with the card over budget.
+    #[test]
+    fn slot_eviction_idle_time_keeps_its_floor_unless_over_budget() {
+        // Unset floor (4 s): as before.
+        assert_eq!(slot_evict_idle(false, 600_000, 4_000), 15_000);
+        assert_eq!(slot_evict_idle(false, 5_000, 4_000), 5_000);
+        assert_eq!(slot_evict_idle(false, 1_000, 4_000), 4_000);
+        // A longer floor holds whatever the sweep says.
+        assert_eq!(slot_evict_idle(false, 5_000, 30_000), 30_000);
+        assert_eq!(slot_evict_idle(false, 600_000, 30_000), 30_000);
+        assert_eq!(slot_evict_idle(false, 600_000, 10_000), 15_000);
+        // Over the card's budget: 3 s, whatever the floor.
+        assert_eq!(slot_evict_idle(true, 600_000, 30_000), 3_000);
     }
 
     /// #3829's figures (RTX 4060 Ti 8 GB, budget 6,910 MB): the queue said
