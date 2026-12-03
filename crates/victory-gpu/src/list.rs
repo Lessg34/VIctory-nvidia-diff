@@ -366,6 +366,16 @@ pub(crate) fn idle() -> (usize, u64) {
     (idle.0.len(), idle.1)
 }
 
+/// Title lists made since the start, for the heap census.
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub(crate) static TITLE_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the heap census: the host lists idle in [`IDLE`].
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub(crate) fn idle_lists() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
 /// Drop old excess lists only under pressure. Recent lists and a small warm
 /// reserve stay reusable; only reset, GPU-complete lists are in IDLE.
 #[cfg(windows)]
@@ -828,6 +838,8 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+    TITLE_LISTS.fetch_add(1, Ordering::Relaxed);
     #[cfg(not(windows))]
     let _ = thin;
     let list = Box::new(List {

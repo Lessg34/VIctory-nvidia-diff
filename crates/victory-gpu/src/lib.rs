@@ -218,6 +218,8 @@ mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod ab;
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+mod heapcensus;
 
 /// Whether `switch` is on now, if `VICTORY_AB` names it (switches another
 /// crate reads, as `victory-hle` the title's processors).

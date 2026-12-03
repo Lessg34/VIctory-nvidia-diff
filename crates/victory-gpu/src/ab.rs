@@ -69,6 +69,7 @@ fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
 /// phase begins, before any switch changes, with what `switch` is and what it
 /// will be.
 pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
+    crate::heapcensus::start();
     let Some(asked) = asked() else {
         return;
     };
