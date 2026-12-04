@@ -634,6 +634,26 @@ pub(crate) fn neutral_all_kinds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_ALL_KINDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the gray stand-in of an sRGB texture is read as sRGB too
+/// (`VICTORY_NEUTRAL_SRGB=1`; off: as linear, as before).
+///
+/// Read as linear, 0x80 is 0.5 of the light, where the 0x80 of a colour
+/// texture is 0.22: a surface whose colour is not there yet is more than
+/// twice too light for a frame or two, near white in the sun.
+fn neutral_srgb() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_SRGB").is_some_and(|v| v == "1"))
+}
+
+/// Whether a view of `format` (a `DXGI_FORMAT`) turns sRGB into light.
+fn is_srgb(format: u32) -> bool {
+    // R8G8B8A8, BC1, BC2, BC3, B8G8R8A8, B8G8R8X8 and BC7.
+    matches!(format, 29 | 72 | 75 | 78 | 91 | 93 | 99)
+}
+
+/// Since the start: gray stand-ins of sRGB textures, and of the others.
+static NEUTRAL_SRGB: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
@@ -667,7 +687,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                     Height: 1,
                     DepthOrArraySize: depth_or_array,
                     MipLevels: 1,
-                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Format: if neutral_srgb() { DXGI_FORMAT_R8G8B8A8_TYPELESS } else { DXGI_FORMAT_R8G8B8A8_UNORM },
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     ..Default::default()
                 },
@@ -734,14 +754,15 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURE3D: u32 = 8;
     const TEXTURECUBE: u32 = 9;
     const TEXTURECUBE_ARRAY: u32 = 10;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (format, dimension) = match view {
+        View::Shader(_, Some(desc)) => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => (0, 0),
     };
+    let colour = is_srgb(format);
     let all = neutral_all_kinds();
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: if colour && neutral_srgb() { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB } else { DXGI_FORMAT_R8G8B8A8_UNORM },
         ViewDimension: dimension,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: anonymous,
@@ -814,6 +835,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     // SAFETY: a slot of our heap, a live texture of the view's kind.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     NEUTRAL_KINDS[kind as usize].fetch_add(1, Ordering::Relaxed);
+    NEUTRAL_SRGB[usize::from(!colour)].fetch_add(1, Ordering::Relaxed);
     Some(texture.clone())
 }
 
@@ -4747,10 +4769,12 @@ impl HostHeap {
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
                         tracing::info!(
-                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
+                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then; neutral textures given in all: {} in the place of sRGB ones, {} of others (VICTORY_NEUTRAL_SRGB)",
                             all as f64 / n as f64,
                             LATE[3].load(Relaxed),
-                            LATE[4].load(Relaxed)
+                            LATE[4].load(Relaxed),
+                            NEUTRAL_SRGB[0].load(Relaxed),
+                            NEUTRAL_SRGB[1].load(Relaxed)
                         );
                     }
                 } else {
@@ -8481,6 +8505,16 @@ mod tests {
         // SAFETY: the member its dimension says.
         let t = unsafe { array.Anonymous.Texture2DArray };
         assert_eq!((t.MostDetailedMip, t.MipLevels), (0, 4));
+    }
+
+    /// Colour textures' views are told from the others' by their format.
+    #[test]
+    fn colour_views_are_known_by_their_format() {
+        for (plain, srgb) in [(28, 29), (71, 72), (74, 75), (77, 78), (87, 91), (88, 93), (98, 99)] {
+            assert!(!is_srgb(plain) && is_srgb(srgb), "{plain} and {srgb}");
+        }
+        // Nothing known, BC4 to BC6H (masks, normal maps, light).
+        assert!([0, 80, 81, 83, 84, 95, 96].iter().all(|&f| !is_srgb(f)));
     }
 
     /// 2D textures and arrays have a neutral stand-in (1D, 3D and cubes too
