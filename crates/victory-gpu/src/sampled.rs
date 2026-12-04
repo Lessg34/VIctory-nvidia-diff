@@ -57,8 +57,23 @@ const SWEEP_EVERY: u64 = 30;
 /// of staying black for up to [`SWEEP_EVERY`] frames.
 const HELD_SWEEP_EVERY: u64 = 4;
 
-const fn sweep_cadence(any_held: bool) -> u64 {
-    if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
+/// `VICTORY_EVICTED_SWEEP`: frames between readbacks while slot eviction has
+/// slots back at null (1 to 30; 30 unset). A texture let go that comes into
+/// view again is missing until the marks that say so were read back: up to a
+/// second at 30 frames a second.
+fn evicted_sweep() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_EVICTED_SWEEP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(SWEEP_EVERY, |n| n.clamp(1, SWEEP_EVERY))
+    })
+}
+
+fn sweep_cadence(any_held: bool, any_evicted: bool, evicted_sweep: u64) -> u64 {
+    let held = if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY };
+    if any_evicted { held.min(evicted_sweep) } else { held }
 }
 
 /// Last time the 5-second telemetry summary was logged (ms).
@@ -222,7 +237,7 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         consume_readback(m, copy_frame);
         m.pending_fence.store(0, Release);
     }
-    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures());
+    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures(), EVICTED_ANY.load(Relaxed), evicted_sweep());
     let last = m.last_copy_frame.load(Relaxed);
     if frame < last.saturating_add(cadence) {
         return false;
@@ -466,8 +481,11 @@ mod tests {
     #[test]
     fn sweep_cadence_accelerates_while_slots_are_held() {
         use super::{HELD_SWEEP_EVERY, SWEEP_EVERY, sweep_cadence};
-        assert_eq!(sweep_cadence(false), SWEEP_EVERY);
-        assert_eq!(sweep_cadence(true), HELD_SWEEP_EVERY);
-        assert!(sweep_cadence(true) < sweep_cadence(false));
+        assert_eq!(sweep_cadence(false, false, 4), SWEEP_EVERY);
+        assert_eq!(sweep_cadence(true, false, SWEEP_EVERY), HELD_SWEEP_EVERY);
+        // Slots slot eviction put back to null: as asked, never slower.
+        assert_eq!(sweep_cadence(false, true, SWEEP_EVERY), SWEEP_EVERY);
+        assert_eq!(sweep_cadence(false, true, 2), 2);
+        assert_eq!(sweep_cadence(true, true, SWEEP_EVERY), HELD_SWEEP_EVERY);
     }
 }

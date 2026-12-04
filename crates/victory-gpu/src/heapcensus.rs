@@ -71,9 +71,19 @@ fn census() {
             mb(sum.cbCommitted),
             mb(sum.cbReserved)
         );
+        // By size class (powers of two): the many small blocks the list below leaves out.
+        let mut classes: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for (size, s) in &sizes {
+            let class = classes.entry(usize::BITS - size.leading_zeros()).or_default();
+            class.0 += s.blocks;
+            class.1 += *size as u64 * s.blocks;
+        }
+        let classes: Vec<String> =
+            classes.iter().map(|(bits, (blocks, bytes))| format!("under {} B: {blocks} ({} MB)", 1u64 << bits, bytes >> 20)).collect();
+        tracing::info!("heap census:   by size: {}", classes.join(", "));
         let mut most: Vec<(&usize, &Size)> = sizes.iter().collect();
         most.sort_by_key(|(size, s)| std::cmp::Reverse(**size as u64 * s.blocks));
-        for (size, s) in most.into_iter().take(24) {
+        for (size, s) in most.into_iter().take(90) {
             let mut owners: Vec<String> = s.words.iter().filter_map(|&w| module(w)).collect();
             owners.sort();
             owners.dedup();
