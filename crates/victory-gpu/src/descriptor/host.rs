@@ -766,7 +766,7 @@ pub(crate) fn flash_line() {
     );
     let what = ARRIVED.each_ref().map(|row| row.each_ref().map(|n| n.load(Ordering::Relaxed)));
     tracing::info!(
-        "moved textures in use turned gray, what came 2 s later (the same texture: a flash; another one, there at once; another one, data came later; unreadable): \n         colour {:?}, others {:?}",
+        "moved textures in use turned gray, what came 2 s later (the same texture: a flash; another one, there at once; another one, data came later; unreadable): colour {:?}, others {:?}",
         what[0],
         what[1]
     );
