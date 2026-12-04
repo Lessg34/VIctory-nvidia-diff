@@ -1024,6 +1024,13 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// The submission that must have finished ([`submissions`]) before what is
+/// let go now would be dropped by [`retire`]: the newest one the title made,
+/// and the margin of [`bury_lag`] after it.
+pub(crate) fn retire_mark() -> u64 {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued() + bury_lag()
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {

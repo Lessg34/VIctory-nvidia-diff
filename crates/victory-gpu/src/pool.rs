@@ -197,6 +197,25 @@ pub(crate) fn spares_now() -> usize {
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
 
+/// With [`staging_early`], the least a piece of staging rests (ms).
+const EARLY_REST: u64 = 250;
+
+/// A piece given back, and when it may be used again.
+struct Resting {
+    /// At this time (ms) whatever the card did ([`REST`]).
+    ready: u64,
+    /// Or from this time on (ms), once this submission has finished
+    /// ([`staging_early`]).
+    early: Option<(u64, u64)>,
+    piece: Piece,
+}
+
+impl Resting {
+    fn over(&self, now: u64, finished: u64) -> bool {
+        self.ready <= now || self.early.is_some_and(|(from, mark)| from <= now && mark <= finished)
+    }
+}
+
 fn now() -> u64 {
     crate::host::now_ms()
 }
@@ -404,8 +423,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Bytes in the free ranges of retained blocks.
     free_bytes: u64,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back, the oldest first.
+    resting: VecDeque<Resting>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -591,7 +610,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back(Resting { ready: now + REST, early: None, piece });
+    }
+
+    /// [`Self::give`], the piece to be used again as soon as submission
+    /// `mark` has finished, [`EARLY_REST`] from now at the earliest.
+    fn give_early(&mut self, piece: Piece, now: u64, mark: u64) {
+        self.resting.push_back(Resting { ready: now + REST, early: Some((now + EARLY_REST, mark)), piece });
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -601,10 +626,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_at(now, crate::host::submissions().1, limit, sweep);
+    }
+
+    /// [`Self::reclaim`] when the submissions up to `finished` have finished.
+    fn reclaim_at(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
-        {
+        while let Some(piece) = self.resting.front().filter(|r| r.over(now, finished)).map(|r| r.piece) {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
@@ -716,7 +744,7 @@ impl<B: Clone> Pool<B> {
             // (Pieces that rest count as taken: they are not free yet.)
             c.full[((block.size - free) * 4 / block.size).min(3) as usize] += 1;
         }
-        c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
+        c.resting = self.resting.iter().map(|r| r.piece.len).sum();
         c
     }
 
@@ -1028,8 +1056,32 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        if staging_early() {
+            let mark = crate::host::retire_mark();
+            lock(&STAGING).give_early(self.0, now(), mark);
+        } else {
+            lock(&STAGING).give(self.0, now());
+        }
     }
+}
+
+/// Whether a piece of texture staging is used again once the card is done
+/// with it (`VICTORY_STAGING_EARLY=1`; off by default), not [`REST`] later.
+///
+/// Turning the camera in the world stages about 150 MB of textures a second,
+/// and what was staged in the last 2.5 seconds rests: some 400 MB of blocks,
+/// the PC's memory, locked. A piece comes back with the last list that names
+/// it; it then waits for the submissions [`crate::host::retire`] waits for
+/// before it drops an object, and [`EARLY_REST`] at least.
+fn staging_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_STAGING_EARLY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("texture staging is used again once the card is done with it (VICTORY_STAGING_EARLY)");
+        }
+        on
+    })
 }
 
 impl StagingPiece {
@@ -2338,6 +2390,37 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn an_early_piece_waits_for_its_submission_and_never_longer_than_the_others() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let (first, ..) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        let (second, ..) = pool.take(BLOCK / 4, 1, 0, || None).unwrap();
+        let (plain, ..) = pool.take(BLOCK / 4, 1, 0, || None).unwrap();
+        pool.give_early(first, 0, 10);
+        pool.give_early(second, 0, 20);
+        pool.give(plain, 0);
+        // The card is done, but it is too soon; then time is up, and it is not.
+        pool.reclaim_at(EARLY_REST - 1, 10, SPARE, false);
+        assert_eq!(pool.resting.len(), 3);
+        pool.reclaim_at(EARLY_REST, 9, SPARE, false);
+        assert_eq!(pool.resting.len(), 3);
+        // Both: the first alone.
+        pool.reclaim_at(EARLY_REST, 10, SPARE, false);
+        assert_eq!(pool.resting.len(), 2);
+        // The second as well, and not the one given back as before.
+        pool.reclaim_at(REST - 1, u64::MAX, SPARE, false);
+        assert_eq!(pool.resting.len(), 1);
+        pool.reclaim_at(REST, 0, SPARE, false);
+        assert!(pool.resting.is_empty());
+        // A card that never finishes holds a piece no longer than before.
+        let (stuck, ..) = pool.take(BLOCK / 4, 1, REST, || None).unwrap();
+        pool.give_early(stuck, REST, u64::MAX);
+        pool.reclaim_at(2 * REST - 1, 0, SPARE, false);
+        assert_eq!(pool.resting.len(), 1);
+        pool.reclaim_at(2 * REST, 0, SPARE, false);
+        assert!(pool.resting.is_empty());
     }
 
     #[test]

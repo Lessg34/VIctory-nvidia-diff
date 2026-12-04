@@ -338,12 +338,22 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
     }
 }
 
+/// The RAM line: what the game takes of the PC's memory (its pages there,
+/// and what the card holds of it, locked outside of them), then the private
+/// bytes. Those hold the card's own memory a second time (15.3 GB on
+/// 2026-12-03 with 7.5 GB of it on the card), and were all this line said.
+/// What Windows compressed of the game is in the second alone.
+fn ram_line(taken: u64, private: u64) -> String {
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    format!("RAM {:.1} GB  RESERVED {:.1}", gb(taken), gb(private))
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds,
 /// `output` the picture's size.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = process_memory();
+    let (held, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
@@ -376,7 +386,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
+        ram_line(held + shared, private),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         cpu,
         free,
@@ -535,10 +545,10 @@ impl Panel {
             None => (0.0, 0.0),
         };
         let (free, total, commit_left) = pc_memory();
-        let (_, private) = process_memory();
-        let [budget, used, ..] = host.video_memory().unwrap_or_default();
+        let (held, _) = process_memory();
+        let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
-        let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
+        let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(held + shared, total), ratio(used, budget)];
         for (graph, sample) in self.history.iter_mut().zip(samples) {
             if graph.len() == HISTORY {
                 graph.remove(0);
@@ -1014,6 +1024,12 @@ mod tests {
     }
 
     /// The frame generation line fits the box and says what is shown.
+    #[test]
+    fn the_ram_line_says_what_is_taken_before_what_is_reserved() {
+        assert_eq!(ram_line(9 << 30, 31 << 29), "RAM 9.0 GB  RESERVED 15.5");
+        assert!(ram_line(99 << 30, 99 << 30).len() <= COLUMNS as usize);
+    }
+
     #[test]
     fn generated_frames_are_told() {
         use crate::streamline::FramegenReading::*;
