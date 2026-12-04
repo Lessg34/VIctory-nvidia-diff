@@ -342,11 +342,24 @@ fn next_pressure_relative(was: bool, physical: u64, commit: u64, total_physical:
     }
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+/// `VICTORY_PRESSURE_FREE_MB=N` (unset: 3 GB to enter, 5 GB to leave): free RAM at or under which host memory
+/// pressure is entered; it is left at twice that. A 16 GB PC is under the fixed lines for all of play, and
+/// pressure holds textures back (64 MB ahead, no catching up) and settles all flights every 1.5 s. The
+/// commit lines stay as they are: those are what allocations fail at.
+fn pressure_free() -> Option<u64> {
+    static FREE: OnceLock<Option<u64>> = OnceLock::new();
+    *FREE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_PRESSURE_FREE_MB").ok()?.trim().parse::<u64>().ok()?;
+        Some(mb.saturating_mul(MIB))
+    })
+}
+
+fn next_pressure(was: bool, physical: u64, commit: u64, free: Option<u64>) -> bool {
+    let (enter, leave) = free.map_or((3 * GIB, 5 * GIB), |f| (f, f.saturating_mul(2)));
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < leave || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= enter || commit <= 4 * GIB
     }
 }
 
@@ -360,7 +373,7 @@ pub(crate) fn refresh() {
     let next = if pressure_relative() {
         next_pressure_relative(was, physical, commit, status.ullTotalPhys, status.ullTotalPageFile)
     } else {
-        next_pressure(was, physical, commit)
+        next_pressure(was, physical, commit, pressure_free())
     };
     let pressure = next;
     // Seconds under pressure, said once a minute (this runs once a second).
@@ -1006,12 +1019,18 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, None));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, None));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, None));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, None));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, None));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, None));
+        // A line of one's own: entered at it, left at twice it; the commit lines stay.
+        let own = Some(GIB);
+        assert!(!next_pressure(false, 2 * GIB, 16 * GIB, own));
+        assert!(next_pressure(false, GIB, 16 * GIB, own));
+        assert!(next_pressure(true, GIB, 16 * GIB, own) && !next_pressure(true, 2 * GIB, 16 * GIB, own));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, own));
     }
 
     #[test]
