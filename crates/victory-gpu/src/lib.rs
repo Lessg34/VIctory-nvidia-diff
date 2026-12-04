@@ -226,6 +226,8 @@ mod hot;
 mod ab;
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod heapcensus;
+#[cfg(windows)]
+mod heaptrim;
 
 /// Whether `switch` is on now, if `VICTORY_AB` names it (switches another
 /// crate reads, as `victory-hle` the title's processors).

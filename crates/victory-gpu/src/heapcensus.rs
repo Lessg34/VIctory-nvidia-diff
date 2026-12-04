@@ -25,12 +25,19 @@ const BUSY: u16 = 4;
 pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let Some(after) = std::env::var("VICTORY_HEAP_CENSUS").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+        // Seconds after the first present, `,` between several.
+        let mut after: Vec<u64> =
+            std::env::var("VICTORY_HEAP_CENSUS").unwrap_or_default().split([',', '+']).filter_map(|v| v.trim().parse().ok()).collect();
+        if after.is_empty() {
             return;
-        };
+        }
+        after.sort_unstable();
         let _ = std::thread::Builder::new().name("victory-heap-census".into()).spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(after));
-            census();
+            let began = std::time::Instant::now();
+            for at in after {
+                std::thread::sleep(std::time::Duration::from_secs(at).saturating_sub(began.elapsed()));
+                census();
+            }
         });
     });
 }
@@ -49,11 +56,16 @@ fn census() {
     let mb = |v: usize| v >> 20;
     use std::sync::atomic::Ordering::Relaxed;
     tracing::info!(
-        "heap census: {} host lists alive, {} of them idle in the pool, {} preludes made; the title made {} lists",
+        "heap census: {} host lists alive, {} of them idle in the pool, {} preludes made; the title made {} lists; host pipelines {} made, {} loaded, {} kept for the library's end, {} shared, {} title pipelines drawn with",
         crate::host::ALIVE[0].load(Relaxed),
         crate::list::idle_lists(),
         crate::host::LISTS[1].load(Relaxed),
-        crate::list::TITLE_LISTS.load(Relaxed)
+        crate::list::TITLE_LISTS.load(Relaxed),
+        crate::pipeline::library_counts()[0],
+        crate::pipeline::library_counts()[1],
+        crate::pipeline::library_counts()[2],
+        crate::pipeline::library_counts()[3],
+        crate::pipeline::library_counts()[4]
     );
     for (i, &heap) in heaps.iter().take(n.min(512)).enumerate() {
         // SAFETY: plain data with its size set.

@@ -978,6 +978,7 @@ fn sweep() {
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
+    crate::heaptrim::start();
     crate::shadow::let_go_idle(video);
     crate::texture::let_go_idle();
     if !reclaimed_request {

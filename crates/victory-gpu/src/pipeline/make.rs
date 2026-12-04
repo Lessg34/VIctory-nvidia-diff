@@ -659,6 +659,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::DRAWN.fetch_add(1, Ordering::Relaxed);
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
@@ -699,6 +700,7 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
         return None;
     }
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::DRAWN.fetch_add(1, Ordering::Relaxed);
         super::library::note_used(&p.key);
     }
     match p.made.get() {

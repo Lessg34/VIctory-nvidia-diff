@@ -1352,6 +1352,13 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// For the heap census: host pipelines made, loaded, and kept alive for the
+/// library's rebuild at the end of the run.
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub(crate) fn library_counts() -> [u64; 5] {
+    library::counts()
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]

@@ -605,6 +605,8 @@ const NEXT_FILE: &str = "host-pipelines.next";
 /// Held locked by the run writing the library ([`writer`]).
 const LOCK_FILE: &str = "host-pipelines.lock";
 const EARLY_FILE: &str = "early-pipelines.txt";
+/// Title pipelines drawn with in the last runs and how many runs ago ([`recent`]).
+const RECENT_FILE: &str = "recent-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -978,6 +980,14 @@ pub(crate) fn pipeline(
             let _turn = load_turn();
             let _all = one_call();
             let _one = same_name(name);
+            // The same pipeline again (a title makes some twice): the object made or
+            // loaded before, not a second one in the driver's memory.
+            if share()
+                && let Some(pso) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).by_name.get(&wide).map(|l| l.0.clone())
+            {
+                SHARED.fetch_add(1, Ordering::Relaxed);
+                return Ok(pso);
+            }
             let named = began.elapsed();
             let _save = hold_for_save().then(|| library.saving.read().unwrap_or_else(|e| e.into_inner()));
             let held = began.elapsed();
@@ -1324,7 +1334,8 @@ pub(crate) fn save(now: bool) {
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
+        .and_then(|()| save_recent(dir));
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -1438,6 +1449,34 @@ impl<T> LivePipelines<T> {
 static LIVE: Mutex<LivePipelines<Later>> = Mutex::new(LivePipelines::new());
 /// The library was rebuilt at the end of the run ([`compact`]).
 static COMPACTED: AtomicBool = AtomicBool::new(false);
+
+/// `VICTORY_PIPELINE_SHARE=1`: a pipeline asked for again under a name that is
+/// alive is that object, not a new one from the library (off; needs the pipelines
+/// kept for the library's rebuild, `VICTORY_LIBRARY_KEEP_MB` not 0). The
+/// library holds one description per name, so the object is the same.
+fn share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_SHARE").is_some_and(|v| v == "1"))
+}
+
+/// Pipelines answered by [`share`], since the start.
+pub(crate) static SHARED: AtomicU64 = AtomicU64::new(0);
+
+/// Title pipelines requested by a draw or dispatch, this run.
+pub(crate) static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// [`crate::pipeline::library_counts`].
+#[cfg(any(feature = "diagnostics", feature = "ab"))]
+pub(crate) fn counts() -> [u64; 5] {
+    let kept = LIVE.lock().unwrap_or_else(|e| e.into_inner()).by_name.len() as u64;
+    [
+        MADE.load(Ordering::Relaxed),
+        LOADED.load(Ordering::Relaxed),
+        kept,
+        SHARED.load(Ordering::Relaxed),
+        DRAWN.load(Ordering::Relaxed),
+    ]
+}
 
 fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
     if keep_bytes() != 0 {
@@ -1755,6 +1794,72 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     }
 }
 
+/// `VICTORY_EARLY_RUNS=<n>`: the pipelines started early are those drawn with
+/// in the last `n` runs, not those of every run there ever was (0, unset: those).
+///
+/// The early list only grows: 4,764 title pipelines of every place seen, of
+/// which a run drew with 2,165. The driver keeps some 0.33 MB of the PC's
+/// memory for each one made (2026-12-04: 2,282 MB in use in its heap in play
+/// against 1,801 MB with the others left until a draw asks for them, 4 ms each).
+fn early_runs() -> u32 {
+    static RUNS: OnceLock<u32> = OnceLock::new();
+    *RUNS.get_or_init(|| std::env::var("VICTORY_EARLY_RUNS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Fewer pipelines than this drawn with, and a run says nothing about which
+/// are wanted (one that ended at the menu): the world's are kept as they are.
+const RECENT_LEAST: usize = 1000;
+
+/// The pipelines of the last runs, by key, with how many runs ago: what
+/// [`RECENT_FILE`] holds, if it is asked for ([`early_runs`]) and says enough.
+fn recent() -> Option<&'static std::collections::HashMap<String, u32>> {
+    static RECENT: OnceLock<Option<std::collections::HashMap<String, u32>>> = OnceLock::new();
+    RECENT
+        .get_or_init(|| {
+            if early_runs() == 0 {
+                return None;
+            }
+            let text = DIR.get().and_then(|d| std::fs::read_to_string(d.join(RECENT_FILE)).ok()).unwrap_or_default();
+            let map = parse_recent(&text);
+            tracing::info!(pipelines = map.len(), "title pipelines drawn with in the last runs (VICTORY_EARLY_RUNS)");
+            (map.len() >= RECENT_LEAST).then_some(map)
+        })
+        .as_ref()
+}
+
+fn parse_recent(text: &str) -> std::collections::HashMap<String, u32> {
+    text.lines().filter_map(|l| l.split_once(' ').and_then(|(k, n)| Some((k.to_owned(), n.trim().parse().ok()?)))).collect()
+}
+
+/// The keys drawn with in this run.
+fn drawn_now() -> MutexGuard<'static, HashSet<String>> {
+    static KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    KEYS.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the file holds after this run: what it drew with is new (0 runs ago),
+/// the rest one run older, and gone once `runs` old. A run that drew with
+/// little ages nothing.
+fn aged(old: &std::collections::HashMap<String, u32>, drawn: &HashSet<String>, runs: u32) -> std::collections::BTreeMap<String, u32> {
+    let older = u32::from(drawn.len() >= RECENT_LEAST);
+    let mut new: std::collections::BTreeMap<String, u32> =
+        old.iter().map(|(k, n)| (k.clone(), n + older)).filter(|(_, n)| *n < runs).collect();
+    new.extend(drawn.iter().map(|k| (k.clone(), 0)));
+    new
+}
+
+/// Writes [`RECENT_FILE`], with [`early_runs`]. The runs before are read once,
+/// so that a run that saves several times ages them once.
+fn save_recent(dir: &Path) -> std::io::Result<()> {
+    if early_runs() == 0 {
+        return Ok(());
+    }
+    static BEFORE: OnceLock<std::collections::HashMap<String, u32>> = OnceLock::new();
+    let before = BEFORE.get_or_init(|| parse_recent(&std::fs::read_to_string(dir.join(RECENT_FILE)).unwrap_or_default()));
+    let lines: Vec<String> = aged(before, &drawn_now(), early_runs()).iter().map(|(k, n)| format!("{k} {n}")).collect();
+    write_atomically(&dir.join(RECENT_FILE), lines.join("\n").as_bytes())
+}
+
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -1779,6 +1884,9 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 /// requested before or not, so that the driver's own cache holds it for
 /// later runs.
 pub(crate) fn wanted_early(key: &str) -> bool {
+    if let Some(recent) = recent() {
+        return recent.contains_key(key);
+    }
     static ALL: OnceLock<bool> = OnceLock::new();
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
@@ -1788,11 +1896,18 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 
 /// The keys of the early list: the pipelines earlier runs drew with.
 pub(crate) fn early_keys() -> HashSet<String> {
+    if let Some(recent) = recent() {
+        return recent.keys().cloned().collect();
+    }
     used().clone().unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
+    if early_runs() > 0 {
+        drawn_now().insert(key.to_owned());
+        USED_CHANGED.store(true, Ordering::Relaxed);
+    }
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
@@ -1809,6 +1924,22 @@ mod tests {
     fn a_save_buffer_the_host_cannot_give_is_refused() {
         assert!(zeroed(usize::MAX / 2).is_none());
         assert_eq!(zeroed(100).as_deref(), Some(&[0u8; 100][..]));
+    }
+
+    #[test]
+    fn pipelines_of_the_last_runs_age_out() {
+        let set = |keys: std::ops::Range<usize>| keys.map(|k| format!("k{k}")).collect::<HashSet<String>>();
+        let first = aged(&Default::default(), &set(0..1500), 2);
+        assert_eq!(first.len(), 1500);
+        let first = first.into_iter().collect();
+        let second = aged(&first, &set(1000..2500), 2);
+        assert_eq!((second["k0"], second["k1200"], second["k2400"]), (1, 0, 0));
+        let second = second.into_iter().collect();
+        let third = aged(&second, &set(1000..2500), 2);
+        assert!(!third.contains_key("k0") && third.len() == 1500);
+        // A run that ended at the menu ages nothing.
+        assert_eq!(aged(&second, &set(0..10), 2)["k500"], 1);
+        assert_eq!(parse_recent("a 0\nb 2\nbad\n").len(), 2);
     }
 
     /// Names spread over the shards by their first hex digits; a name that
