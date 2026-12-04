@@ -7702,6 +7702,7 @@ mod membench;
 pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
+mod dash;
 mod panel;
 pub(crate) mod place;
 mod pacing;

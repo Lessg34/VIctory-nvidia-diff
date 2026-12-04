@@ -22,6 +22,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
+mod live;
+
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
 
@@ -48,6 +50,13 @@ const UPLOADS: usize = 4;
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+}
+
+/// `VICTORY_PANEL_PLAIN=1`: the white text on black of before in place of the
+/// painted panel ([`live`]).
+fn plain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL_PLAIN"))
 }
 
 /// Whether it is shown now.
@@ -396,6 +405,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
 /// The buffers of a box that size and format.
 struct Buffers {
     shape: Shape,
+    /// In pixels.
+    size: (u32, u32),
     format: DXGI_FORMAT,
     scale: u32,
     pitch: u32,
@@ -412,7 +423,11 @@ unsafe impl Send for Buffers {}
 
 impl Buffers {
     fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(shape, scale);
+        Some(Buffers { shape, scale, ..Buffers::sized(host, size(shape, scale), format)? })
+    }
+
+    /// For pictures of that size, given as bytes ([`Buffers::put`]).
+    fn sized(host: &Host, (width, height): (u32, u32), format: DXGI_FORMAT) -> Option<Buffers> {
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -437,12 +452,17 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+        Some(Buffers { shape: PANEL, size: (width, height), format, scale: 1, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
     fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
         let Some(colours) = colours(self.format) else { return };
         let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
+        self.put(&picture);
+    }
+
+    /// The next picture: rows of the pitch, as long as the buffers.
+    fn put(&mut self, picture: &[u8]) {
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -452,7 +472,7 @@ impl Buffers {
     /// Records the copy of the box onto `back` (of `width` x `height`, in the
     /// state to be copied into), its upper left corner at `at`.
     fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
-        let (w, h) = size(self.shape, self.scale);
+        let (w, h) = self.size;
         if at.0 >= width || at.1 >= height {
             return;
         }
@@ -510,6 +530,7 @@ pub(super) struct Panel {
     history: Vec<Vec<f32>>,
     /// [`cpu_times`] at the last text, and when.
     cpu: Option<((u64, u64, u64), Instant)>,
+    live: live::Live,
 }
 
 impl Panel {
@@ -531,6 +552,7 @@ impl Panel {
             output: (0, 0),
             history: vec![Vec::new(); GRAPHS as usize],
             cpu: None,
+            live: live::Live::new(),
         }
     }
 
@@ -564,8 +586,18 @@ impl Panel {
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
+            self.live.hide();
             return;
         }
+        if !plain() {
+            self.live.frame(line);
+        } else {
+            self.plain_frame(line);
+        }
+    }
+
+    /// As [`Panel::frame`], for the plain panel while it is shown.
+    fn plain_frame(&mut self, line: bool) {
         let now = Instant::now();
         if self.frames == 0 {
             // Shown from here on, whatever the hidden gap was: a window
@@ -605,6 +637,12 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
+        if !plain() {
+            if shown().load(Ordering::Relaxed) {
+                self.live.draw(host, list, back, (width, height), format);
+            }
+            return;
+        }
         // A failed making of the buffers gives up on this picture only: a
         // resize (or a format change) tries again.
         let scale = scale(height);
@@ -994,6 +1032,9 @@ mod tests {
         shown().store(true, Ordering::Relaxed);
         let mut p = Panel::new();
         p.frame(false);
+        p.frame(false);
+        p.plain_frame(false);
+        assert_eq!(p.live.kept(), 1);
         // Hidden again, its window frozen where the hide caught it.
         shown().store(false, Ordering::Relaxed);
         p.frame(false);
@@ -1002,6 +1043,8 @@ mod tests {
         // Re-shown within the second: the window starts over.
         shown().store(true, Ordering::Relaxed);
         p.frame(false);
+        assert_eq!(p.live.kept(), 0, "the hidden gap became a frame time");
+        p.plain_frame(false);
         assert_eq!(p.worst, 0.0, "the hidden gap became a frame time");
         assert_eq!(p.frames, 1);
         shown().store(was, Ordering::Relaxed);
