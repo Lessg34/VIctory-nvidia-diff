@@ -1198,9 +1198,10 @@ fn store_later() -> bool {
 /// 20 to 775 ms (136 on average, 43 of 178 in a run on the heist route of
 /// 2026-12-02, most beside a load), and the draw waited for the store:
 /// a pipeline made in 16 ms froze its frame 280 ms.
+/// Tests store at once: they load a pipeline right after making it.
 fn store_aside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_ASIDE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| !cfg!(test) && std::env::var_os("VICTORY_LIBRARY_STORE_ASIDE").is_none_or(|v| v != "0"))
 }
 
 /// Longest a pipeline waits in [`LATER`] for a moment no load runs: past
