@@ -5217,12 +5217,21 @@ impl State {
     /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// reflections hold earlier frames' bytes (`VICTORY_RAYMISS_WATER=0` leaves them out too, to
+    /// see what the sky's light does to water indoors: a test, not a setting to play with).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        static WATER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss)
+        {
+            return false;
+        }
+        match self.miss_layer(p) {
+            crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA => true,
+            u32::MAX => false,
+            _ => *WATER.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_WATER").is_some_and(|v| v == "0")),
+        }
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`

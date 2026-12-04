@@ -4027,6 +4027,31 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
 }
 
+/// `VICTORY_SLOT_EVICT_MIN_KB=<n>` (off by default): slot eviction keeps the
+/// copies under this size while the larger idle ones cover what it needs.
+///
+/// Oldest first whatever their size, one pass let go of 20,835 copies for
+/// 271 MB (city route, 2026-12-04): 13 KB each, hundreds of them made again as
+/// the camera came back to them, gray meanwhile.
+#[cfg(windows)]
+fn slot_evict_min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_SLOT_EVICT_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 10
+    })
+}
+
+/// `copies` without those under `min` bytes, if the others cover `need`;
+/// else all of them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn large_enough(mut copies: Vec<(usize, u64, u64)>, need: u64, min: u64) -> Vec<(usize, u64, u64)> {
+    let large: u64 = copies.iter().map(|c| c.2).filter(|&bytes| bytes >= min).sum();
+    if min > 0 && large >= need {
+        copies.retain(|c| c.2 >= min);
+    }
+    copies
+}
+
 /// The addresses of the oldest of `copies` (address, last use, bytes),
 /// sorted, whose bytes first cover `need`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -4483,7 +4508,7 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let raw_of: std::collections::HashMap<usize, usize> = raws.iter().map(|(&raw, &at)| (at, raw)).collect();
-    oldest_covering(copies, job.need)
+    oldest_covering(large_enough(copies, job.need, slot_evict_min_bytes()), job.need)
         .into_iter()
         .filter_map(|at| Some(SlotVictim { at, raw: *raw_of.get(&at)?, slots: slots.remove(&at)? }))
         .collect()
@@ -6787,6 +6812,16 @@ mod tests {
         assert_eq!(frame_at(&ring, 2_500), Some(114));
         assert_eq!(frame_at(&ring, 3_000), Some(130));
         assert_eq!(frame_at(&ring, 999), None, "the ring does not reach back that far");
+    }
+
+    /// Small copies stay while the larger ones cover the need, and go with
+    /// them when they do not.
+    #[test]
+    fn small_copies_stay_while_the_large_ones_cover_the_need() {
+        let copies = vec![(0x100, 1, 10), (0x200, 2, 100), (0x300, 3, 10), (0x400, 4, 100)];
+        assert_eq!(large_enough(copies.clone(), 150, 64), vec![(0x200, 2, 100), (0x400, 4, 100)]);
+        assert_eq!(large_enough(copies.clone(), 201, 64), copies);
+        assert_eq!(large_enough(copies.clone(), 50, 0), copies);
     }
 
     /// The oldest copies go first, until their bytes cover the need; the
