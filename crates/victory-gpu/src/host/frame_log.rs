@@ -9,6 +9,17 @@ pub(super) struct FrameLog {
     last: Instant,
     drawn: u64,
     frame: u64,
+    /// `VICTORY_FRAME_PARTS=1` (a test): the totals of the time counters at the
+    /// last present, for one column each with what the frame spent in them.
+    parts: Option<Vec<u64>>,
+}
+
+/// The time counters of the submitting and the sending thread, and after the
+/// sending, in nanoseconds (`submit_split_line` says what each is).
+fn totals() -> Vec<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let after = std::iter::once(&super::AFTER_SEND);
+    super::SPLIT.iter().chain(super::SEND_SPLIT.iter()).chain(after).map(|n| n.load(Relaxed)).collect()
 }
 
 impl FrameLog {
@@ -24,13 +35,18 @@ impl FrameLog {
 
     fn create(path: &Path, now: Instant, drawn: u64) -> io::Result<Self> {
         let mut file = BufWriter::new(File::create_new(path)?);
-        writeln!(file, "frame,elapsed_ms,frame_ms,draws")?;
+        let parts = std::env::var("VICTORY_FRAME_PARTS").is_ok_and(|v| v == "1").then(totals);
+        match &parts {
+            Some(p) => writeln!(file, "frame,elapsed_ms,frame_ms,draws,{}", (0..p.len()).map(|i| format!("p{i}")).collect::<Vec<_>>().join(","))?,
+            None => writeln!(file, "frame,elapsed_ms,frame_ms,draws")?,
+        }
         Ok(Self {
             file,
             start: now,
             last: now,
             drawn,
             frame: 0,
+            parts,
         })
     }
 
@@ -38,12 +54,16 @@ impl FrameLog {
         self.frame += 1;
         let elapsed = now.duration_since(self.start).as_secs_f64() * 1000.0;
         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
-        writeln!(
-            self.file,
-            "{},{elapsed:.3},{ms:.3},{}",
-            self.frame,
-            drawn.saturating_sub(self.drawn)
-        )?;
+        write!(self.file, "{},{elapsed:.3},{ms:.3},{}", self.frame, drawn.saturating_sub(self.drawn))?;
+        if let Some(last) = &mut self.parts {
+            let now = totals();
+            for (a, b) in now.iter().zip(last.iter()) {
+                // (The frame-rate line sets them back to 0.)
+                write!(self.file, ",{:.2}", a.checked_sub(*b).unwrap_or(*a) as f64 / 1e6)?;
+            }
+            *last = now;
+        }
+        writeln!(self.file)?;
         if self.frame.is_multiple_of(16) {
             self.file.flush()?;
         }
