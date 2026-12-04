@@ -1340,19 +1340,6 @@ mod late {
         }
     }
 
-    /// Tests: forget the pages of `[from, to)`. The set is kept by address for
-    /// the whole process, so pages learned by another test in memory since
-    /// freed would otherwise show as written in memory given out again.
-    #[cfg(test)]
-    pub(super) fn forget(from: usize, to: usize) {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = pages.as_mut() {
-            for page in from / PAGE..to.div_ceil(PAGE) {
-                p.remove(&page);
-            }
-        }
-    }
-
     fn learn(from: usize, to: usize, by: &str) {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = pages.get_or_insert_with(Default::default);
@@ -2289,9 +2276,6 @@ mod tests {
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         late::forget_pages(page, page + 2 * 4096);
         let (kept, changed) = (page, page + 4096 + 64);
-        // Whole pages of `memory` only: no live allocation of another test is
-        // in them, so what is there was learned in memory since freed.
-        late::forget(page, page + 3 * 4096);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
         let sent = [(kept, 32, 0), (changed, 240, 256)];
@@ -2316,7 +2300,6 @@ mod tests {
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         late::forget_pages(page, page + 2 * 4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
-        late::forget(page, page + 3 * 4096);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
         let up = upload.as_ptr() as usize;
