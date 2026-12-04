@@ -1,7 +1,6 @@
-# VIctory, fork de Lessg
+# VIctory, par Lessg
 
-Un fork de [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
-pour les PC avec **16 Go de RAM et une carte NVIDIA de 12 Go**. Les changements ci-dessous ont été
+Pour les PC avec **16 Go de RAM et une carte NVIDIA de 12 Go**. Les changements ci-dessous ont été
 écrits avec Claude Code et mesurés sur un seul PC : RTX 5070 12 Go, 16 Go de RAM, profil Series S.
 
 **Ce dépôt et ses releases ne contiennent aucun fichier du jeu.** Il faut votre propre dump.
@@ -75,7 +74,6 @@ Compiler soi-même : `cargo build --release --locked -p victory`.
 
 ## Crédits et licence
 
-L'essentiel du code vient de
-[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) et de ses contributeurs, avec des
-reprises d'autres forks ; leurs commits sont gardés dans l'historique. Même licence que le projet
-d'origine : voir [LICENSE](LICENSE).
+Version modifiée par Lessg depuis le 2 décembre 2026 à partir de VIctory-NVIDIA (trustno1-coder et
+contributeurs). Les autres auteurs sont nommés dans le code et dans l'historique. Licence GPL v3 :
+voir [LICENSE](LICENSE).

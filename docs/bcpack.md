@@ -35,7 +35,7 @@ strips may already have written destination bytes, as before.
 ## Provenance
 
 The scheduler and BC2 reconstruction are adapted from the standalone Rust fix
-in [Mandy #2567](https://github.com/ProjectLeonida/mandy/pull/2567), revision
+in Mandy #2567 (ProjectLeonida/mandy#2567), revision
 `cb947eac0d1b46ac8a5938d06a17fe7bd95cfe12`. The source is GPL-3.0-or-later,
 as is this repository. Implementation and review were AI-assisted with Codex.
 
@@ -104,7 +104,7 @@ outputs must not be replaced with output from this decoder.
 
 ## Scope and overlap
 
-Open [#623](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/623) also changes
+Open #623 (trustno1-coder/VIctory-NVIDIA#623) also changes
 BCPack scheduling for performance. This is a correctness fix against current
 main; any alternate C scheduler should satisfy these independent cases before
 being selected. The changes in #614 and #1633 concern other CPU/memory paths.

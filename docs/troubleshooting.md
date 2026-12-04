@@ -2,7 +2,7 @@
 
 The questions asked most often in the issues, with the answers given there.
 Before opening a new issue, update to the
-[latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest)
+[latest release](https://github.com/Lessg34/VIctory-nvidia-diff/releases/latest)
 and look for your error below. Many crashes reported on older releases are
 already fixed.
 

@@ -318,7 +318,7 @@ pub(super) fn paint(n: &Numbers, f: &Fonts) -> Picture {
     const R: f32 = WIDTH - 14.0;
 
     // The name.
-    let x = p.text(&f.title, L, 7.0, TEXT, "LESSG FORK");
+    let x = p.text(&f.title, L, 7.0, TEXT, "VICTORY LESSG");
     p.text(&f.label, x + 10.0, 12.0, DIM, &n.build);
     p.right(&f.label, R, 12.0, DIM, "F1 menu \u{b7} F3");
     p.rule(36.0);
