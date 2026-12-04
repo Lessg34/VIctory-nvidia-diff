@@ -10,7 +10,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer pull request push replaces the old run; a push to main runs to the
+  # end, so a release is never cut off between its tag and its victory.exe.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,5 +31,78 @@ jobs:
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Includes xtask's repository_passes_policy, the asset-policy check.
+      # A failure is also told as an annotation (failed tests and their
+      # panics), which the run's page shows without opening the log.
       - name: Tests
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/tests.txt"; then
+            summary=$(grep -E -A3 "^test .* FAILED$|panicked at|^error: test failed|^error(\[|:)" "$RUNNER_TEMP/tests.txt" | head -60 \
+              | sed -e 's/%/%25/g' -e 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}')
+            echo "::error title=Tests failed::${summary}"
+            exit 1
+          fi
+
+  # Every push to main that passes `check` is released: victory.exe built in
+  # release mode, under the date it is posted (UTC), vYYYY.MM.DD.NN, NN
+  # counting the releases of that day. "[skip release]" in the head commit's
+  # message leaves the push unreleased; "[release v2026.11.30.02]" in it
+  # names the release instead, a suffix allowed ("[release v2026.11.30.03-ramv2]";
+  # refused if that tag exists).
+  release:
+    needs: check
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      !contains(github.event.head_commit.message, '[skip release]')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        run: cargo build --release --locked -p victory
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet
+          if [ -n "$(git tag --points-at HEAD --list 'v*')" ]; then
+            echo "This commit is already released: $(git tag --points-at HEAD --list 'v*')"
+            exit 0
+          fi
+          prev=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          day=$(date -u +%Y.%m.%d)
+          n=1
+          while git rev-parse -q --verify "refs/tags/v$day.$(printf %02d $n)" >/dev/null; do
+            n=$((n + 1))
+          done
+          tag="v$day.$(printf %02d $n)"
+          want=$(git log -1 --format=%B | grep -oE '\[release v[0-9][0-9A-Za-z.-]*[0-9A-Za-z]\]' | head -1 | sed -E 's/^\[release (.*)\]$/\1/' || true)
+          if [ -n "$want" ]; then
+            if git rev-parse -q --verify "refs/tags/$want" >/dev/null; then
+              echo "::error::The commit asks for release $want, but that tag exists."
+              exit 1
+            fi
+            tag=$want
+          fi
+          {
+            echo "Automatic build of \`main\` at \`${GITHUB_SHA::8}\`, posted $(date -u +%Y-%m-%d)."
+            if [ -n "$prev" ]; then
+              echo
+              echo "## Changes since $prev"
+              git log --no-merges --format='- %s (`%h`)' "$prev..HEAD"
+            fi
+          } > notes.md
+          gh release create "$tag" target/release/victory.exe \
+            --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md
+          echo "Released $tag"
