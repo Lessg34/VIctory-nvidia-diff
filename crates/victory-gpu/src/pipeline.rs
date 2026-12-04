@@ -121,6 +121,7 @@ fn names_logged() -> bool {
 /// like a program's (a stage prefix such as `CS_`, or a file and a program joined by `:`); the
 /// first four different ones.
 #[cfg(any(feature = "diagnostics", test))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 fn names_in(container: &[u8]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b':';

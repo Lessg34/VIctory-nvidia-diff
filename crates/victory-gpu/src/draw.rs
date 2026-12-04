@@ -875,6 +875,7 @@ fn sample_mask_on() -> bool {
 
 /// The draws dropped since [`take_dropped`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed).saturating_sub(DROPPED_TAKEN.load(Ordering::Relaxed))
 }

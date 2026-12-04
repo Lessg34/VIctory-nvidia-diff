@@ -88,8 +88,6 @@ struct Glyph {
 
 /// The printable ASCII characters and a few more of one size.
 struct Font {
-    height: usize,
-    ascent: f32,
     glyphs: Vec<Glyph>,
 }
 
@@ -172,7 +170,7 @@ impl Font {
                     .collect();
                 SelectObject(dc, old);
                 let _ = DeleteObject(bitmap.into());
-                out = Some(Font { height: high / FINE, ascent: metrics.tmAscent as f32 / FINE as f32, glyphs });
+                out = Some(Font { glyphs });
             }
             SelectObject(dc, old_font);
             let _ = DeleteObject(font.into());

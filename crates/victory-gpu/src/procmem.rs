@@ -259,7 +259,7 @@ fn regions_text(mut all: Vec<Allocation>) -> String {
     let total: u64 = all.iter().map(|a| a.1).sum();
     let sizes: Vec<String> =
         EDGES.iter().zip(buckets).map(|(&(_, name), (n, bytes))| format!("{name}: {n} ({} MB)", bytes >> 20)).collect();
-    all.sort_by(|a, b| b.1.cmp(&a.1));
+    all.sort_by_key(|a| std::cmp::Reverse(a.1));
     let largest: Vec<String> = all
         .iter()
         .take(20)

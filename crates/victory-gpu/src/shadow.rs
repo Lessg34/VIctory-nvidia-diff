@@ -7500,6 +7500,7 @@ impl Shadow {
 
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copy_lock`.
+    #[allow(dead_code)]
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let (slots, memo) = self.ranged_parts(from, to);
         slots.max(memo)

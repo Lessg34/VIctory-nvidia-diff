@@ -4750,6 +4750,7 @@ impl Steps {
         self.0.push(step);
     }
 
+    #[allow(dead_code)]
     fn extend(&mut self, steps: impl IntoIterator<Item = Step>) {
         for step in steps {
             self.push(step);
@@ -5374,7 +5375,7 @@ mod relay_tests {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            if seed % 3 == 0 && !held.is_empty() {
+            if seed.is_multiple_of(3) && !held.is_empty() {
                 ring.give_back(held.pop_front().unwrap());
                 continue;
             }

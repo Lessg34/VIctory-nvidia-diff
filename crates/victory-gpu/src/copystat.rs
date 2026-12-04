@@ -1652,6 +1652,7 @@ fn log_heap_elsewhere() {
 }
 
 /// Bytes as megabytes, for the diagnostics logs.
+#[allow(dead_code)]
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / (1 << 20) as f64
 }

@@ -111,6 +111,7 @@ pub(crate) struct Lowered {
     pub selects: usize,
     /// Each loop's iteration limit, by header in block order.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub loop_caps: Vec<u32>,
 }
 
