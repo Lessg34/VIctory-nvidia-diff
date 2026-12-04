@@ -309,6 +309,7 @@ fn consume_readback(m: &Marks, frame: u64) {
     let now = crate::host::now_ms();
     if now >= LAST_LOG_MS.load(Relaxed) + 5000 {
         LAST_LOG_MS.store(now, Relaxed);
+        crate::descriptor::host::flash_line();
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();

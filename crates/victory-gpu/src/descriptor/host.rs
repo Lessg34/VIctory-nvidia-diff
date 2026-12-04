@@ -654,6 +654,124 @@ fn is_srgb(format: u32) -> bool {
 /// Since the start: gray stand-ins of sRGB textures, and of the others.
 static NEUTRAL_SRGB: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Since the start, title slots that showed a texture shaders had read in the
+/// last 30 frames and were given the gray stand-in instead, which is what a
+/// surface turning white for a moment is: colour (sRGB) textures, then others;
+/// by what the slot was written with ([`Kin`]: the same, moved, another size,
+/// another one, another dimension), and last those let go by eviction.
+static FLASHES: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+
+/// `VICTORY_FLASH_CHECK=1` (off by default, a test): counts [`FLASHES`] and looks
+/// at what the textures turned out to be ([`ARRIVED`]).
+fn flash_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FLASH_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Counts one of [`FLASHES`]: slot `index` showed `old` and turns gray, `why`
+/// its place in the list.
+fn note_flash(index: u32, old: Option<&View>, new: Option<&View>, why: usize) {
+    if !flash_check() || crate::sampled::sampled_lately(index, 30) != Some(true) {
+        return;
+    }
+    let format = match old {
+        Some(View::Shader(_, Some(desc))) => desc[0],
+        Some(View::Placed(false, resource, desc)) if resource[0] != 1 => desc[0],
+        _ => return,
+    };
+    FLASHES[usize::from(!is_srgb(format))][why].fetch_add(1, Ordering::Relaxed);
+    if why != 1 {
+        return;
+    }
+    // Was it the same texture on its way to a new place, or another one?
+    let (Some(View::Placed(false, resource, from)), Some(View::Placed(false, _, to))) = (old, new) else {
+        return;
+    };
+    let at = |d: &[u32]| u64::from(d[10]) | u64::from(d[11]) << 32;
+    let Some(bytes) = crate::resource::placed_bytes(resource) else {
+        return;
+    };
+    let before = ends_hash(at(from), bytes);
+    let then = ends_hash(at(to), bytes);
+    let mut waiting = ARRIVING.lock().unwrap_or_else(|e| e.into_inner());
+    if waiting.len() < 50_000 {
+        waiting.push((crate::host::now_ms(), at(to), bytes, before, then, !is_srgb(format)));
+    }
+}
+
+/// Moved textures whose arrival is still to be looked at ([`note_flash`]):
+/// when, where, how long, the old texture's bytes, the new place's bytes at
+/// that moment, whether it is not a colour texture.
+#[allow(clippy::type_complexity)]
+static ARRIVING: std::sync::Mutex<Vec<(u64, u64, u64, Option<u64>, Option<u64>, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// What those turned out to be, colour textures then others: the texture that
+/// was shown before (a flash), another one that was there at once, another one
+/// whose data came later, not readable.
+static ARRIVED: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+
+/// A hash of the first and last 4 KiB of title memory (all of it under 8 KiB).
+fn ends_hash(at: u64, bytes: u64) -> Option<u64> {
+    use std::hash::Hasher;
+    const END: u64 = 4096;
+    if at == 0 || bytes == 0 {
+        return None;
+    }
+    let ends = if bytes <= 2 * END { vec![(0, bytes)] } else { vec![(0, END), (bytes - END, END)] };
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut buffer = [0u8; 8192];
+    for (offset, len) in ends {
+        let part = &mut buffer[..len as usize];
+        if !crate::host::read_into((at + offset) as *const u8, part) {
+            return None;
+        }
+        hash.write(part);
+    }
+    Some(hash.finish())
+}
+
+/// Looks at the textures of [`ARRIVING`] that have had 2 s to come.
+fn look_at_arrivals() {
+    let now = crate::host::now_ms();
+    let due: Vec<_> = {
+        let mut waiting = ARRIVING.lock().unwrap_or_else(|e| e.into_inner());
+        let (due, left) = std::mem::take(&mut *waiting).into_iter().partition(|a| now >= a.0 + 2000);
+        *waiting = left;
+        due
+    };
+    for (_, at, bytes, before, then, other) in due {
+        let outcome = match (before, then, ends_hash(at, bytes)) {
+            (Some(before), _, Some(now)) if before == now => 0,
+            (Some(_), Some(then), Some(now)) if then == now => 1,
+            (Some(_), Some(_), Some(_)) => 2,
+            _ => 3,
+        };
+        ARRIVED[usize::from(other)][outcome].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`FLASHES`] for the log, every 5 s with the marks' own line.
+pub(crate) fn flash_line() {
+    if !flash_check() {
+        return;
+    }
+    look_at_arrivals();
+    let all = FLASHES.each_ref().map(|row| row.each_ref().map(|n| n.load(Ordering::Relaxed)));
+    tracing::info!(
+        "textures in use turned gray, since the start (same, moved, another size, another texture, another dimension, let go): \
+         colour {:?}, others {:?}",
+        all[0],
+        all[1]
+    );
+    let what = ARRIVED.each_ref().map(|row| row.each_ref().map(|n| n.load(Ordering::Relaxed)));
+    tracing::info!(
+        "moved textures in use turned gray, what came 2 s later (the same texture: a flash; another one, there at once; another one, data came later; unreadable): \n         colour {:?}, others {:?}",
+        what[0],
+        what[1]
+    );
+}
+
 /// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
@@ -4506,10 +4624,13 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+            let kept = old.as_ref().is_some_and(|old| kept_meanwhile(old, &view));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
+                if let Some(old) = &old {
+                    note_flash(index, Some(old), Some(&view), kin(old, &view) as usize);
+                }
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.at(index));
@@ -4953,7 +5074,10 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                note_flash(index, Some(&view), None, 5);
+                neutral_for(&view, self.at(index))
+            }
             None => {
                 null_view(self.at(index));
                 None
@@ -4978,7 +5102,10 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                note_flash(index, Some(&view), None, 5);
+                neutral_for(&view, self.at(index))
+            }
             None => {
                 null_view(self.at(index));
                 None
@@ -6291,10 +6418,13 @@ impl HostHeap {
                     return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                let kept = old.as_ref().is_some_and(|old| kept_meanwhile(old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
+                    if let Some(old) = &old {
+                        note_flash(index, Some(old), Some(&view), kin(old, &view) as usize);
+                    }
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
@@ -6327,10 +6457,13 @@ impl HostHeap {
                     return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                let kept = old.as_ref().is_some_and(|old| kept_meanwhile(old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, not uploaded yet");
+                    if let Some(old) = &old {
+                        note_flash(index, Some(old), Some(&view), kin(old, &view) as usize);
+                    }
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
@@ -6355,6 +6488,13 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
+            }
+            if later
+                && !self.sampler
+                && is_texture_view(&view)
+                && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+            {
+                note_flash(index, Some(&old), Some(&view), kin(&old, &view) as usize);
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
